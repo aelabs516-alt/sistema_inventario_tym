@@ -104,9 +104,11 @@ const State = {
   pedidosAccesorios: [],
   rotulos: [],
   facturacion: [],
+  bajaRotacionDias: 30,
   
   save(onlyKeys = null) {
-    const metadataKeys = ['backup', 'backupsLog', 'pedidosAccesorios', 'rotulos', 'simulations'];
+    invalidateInventoryCache();
+    const metadataKeys = ['backup', 'backupsLog', 'pedidosAccesorios', 'rotulos', 'simulations', 'bajaRotacionDias'];
     const shouldSyncMetadata = !Array.isArray(onlyKeys) || onlyKeys.some(k => metadataKeys.includes(k));
 
     if (shouldSyncMetadata) {
@@ -115,7 +117,8 @@ const State = {
         backupsLog: this.backupsLog,
         pedidosAccesorios: this.pedidosAccesorios,
         rotulos: this.rotulos,
-        simulations: this.simulations
+        simulations: this.simulations,
+        bajaRotacionDias: this.bajaRotacionDias || 30
       };
       fetch('/api/sync-metadata', {
         method: 'POST',
@@ -218,8 +221,16 @@ async function fetchInitialState(triggerAppShow = true) {
       if (!Array.isArray(State.pve) || State.pve.length === 0) {
         State.pve = [...DEFAULT_PVE];
       }
+      if (!State.bajaRotacionDias || isNaN(parseInt(State.bajaRotacionDias, 10))) {
+        State.bajaRotacionDias = 30;
+      }
+      invalidateInventoryCache();
       
-      previousStateSnapshot = JSON.parse(JSON.stringify(State));
+      const snapshotObj = {};
+      ['users', 'products', 'warehouses', 'pve', 'carriers', 'sellers', 'ingresos', 'salidas', 'traslados', 'reservas', 'facturacion', 'garantias'].forEach(k => {
+        snapshotObj[k] = JSON.parse(JSON.stringify(State[k] || []));
+      });
+      previousStateSnapshot = snapshotObj;
       
       if (triggerAppShow && State.activeUser) {
         if (typeof showApp === 'function') showApp();
@@ -268,9 +279,63 @@ setInterval(() => {
   }
 }, 300000);
 
+// --- CACHÉ DE ALTO RENDIMIENTO PARA STOCK, PRODUCTOS Y SERIALES (O(1)) ---
+let _invCacheRevision = 1;
+let _stockCacheData = null;
+let _stockCacheBuiltAtRev = 0;
+let _stockCacheCountsSig = "";
+let _serialsBaseCache = null;
+let _serialsBaseBuiltAtRev = 0;
+let _serialsBaseCountsSig = "";
+let _productBySkuMap = null;
+let _productMapSig = "";
+
+function getStateCountsSignature() {
+  return `${(State.products || []).length}|${(State.warehouses || []).length}|${(State.ingresos || []).length}|${(State.traslados || []).length}|${(State.salidas || []).length}`;
+}
+
+function invalidateInventoryCache() {
+  _invCacheRevision++;
+  _stockCacheData = null;
+  _serialsBaseCache = null;
+  _productBySkuMap = null;
+}
+
+function getProductBySkuFast(sku) {
+  const prods = State.products || [];
+  const sig = `${_invCacheRevision}:${prods.length}`;
+  if (!_productBySkuMap || _productMapSig !== sig) {
+    _productBySkuMap = new Map();
+    for (let i = 0; i < prods.length; i++) {
+      const p = prods[i];
+      if (p && p.sku) _productBySkuMap.set(p.sku, p);
+    }
+    _productMapSig = sig;
+  }
+  return _productBySkuMap.get(sku);
+}
+
+function refreshIconsIn(rootEl) {
+  if (typeof lucide === "undefined") return;
+  try {
+    if (rootEl) {
+      lucide.createIcons({ root: rootEl });
+    } else {
+      lucide.createIcons();
+    }
+  } catch (e) {
+    lucide.createIcons();
+  }
+}
+
 // --- CALCULADORES DE INVENTARIO EN TIEMPO REAL ---
-// Calcula el stock físico neto de cada producto agrupado por bodega
+// Calcula el stock físico neto de cada producto agrupado por bodega (memoizado)
 function getInventoryStock() {
+  const sig = getStateCountsSignature();
+  if (_stockCacheData && _stockCacheBuiltAtRev === _invCacheRevision && _stockCacheCountsSig === sig) {
+    return _stockCacheData;
+  }
+
   const stock = {}; // Estructura: { sku: { warehouse: qty } }
 
   // Inicializar todo a 0
@@ -323,6 +388,9 @@ function getInventoryStock() {
     }
   });
 
+  _stockCacheData = stock;
+  _stockCacheBuiltAtRev = _invCacheRevision;
+  _stockCacheCountsSig = sig;
   return stock;
 }
 
@@ -479,8 +547,9 @@ function showApp() {
   updateClocks();
   setInterval(updateClocks, 1000);
   
-  // Registrar listeners de navegación
+  // Registrar listeners de navegación y menú lateral auto-ocultable
   initNavigation();
+  initAutoHideSidebar();
   initModules();
 
   // Establecer página principal
@@ -508,12 +577,12 @@ function applyRolePermissions() {
     let isVisible = true;
 
     if (role === "Ventas") {
-      // Ventas: Salida Mercancía, Dashboard, Stock Global, Stock, Documentos Creados, Rótulos, Facturación
-      const allowed = ["module-dashboard", "module-salida", "module-stock", "module-stock-basic", "module-documentos", "module-rotulos", "module-facturacion"];
+      // Ventas: Salida Mercancía, Dashboard, Stock Global, Stock, Baja Rotación, Documentos Creados, Rótulos, Facturación
+      const allowed = ["module-dashboard", "module-salida", "module-stock", "module-stock-basic", "module-baja-rotacion", "module-documentos", "module-rotulos", "module-facturacion"];
       isVisible = allowed.includes(target);
     } else if (role === "Visualización") {
-      // Visualización: Dashboard, Stock Global, Stock, Facturación
-      const allowed = ["module-dashboard", "module-stock", "module-stock-basic", "module-facturacion"];
+      // Visualización: Dashboard, Stock Global, Stock, Baja Rotación, Facturación
+      const allowed = ["module-dashboard", "module-stock", "module-stock-basic", "module-baja-rotacion", "module-facturacion"];
       isVisible = allowed.includes(target);
     } else if (role === "Personalizado") {
       // Personalizado: según perms configurados
@@ -565,6 +634,9 @@ function initNavigation() {
         // Disparar recargas específicas de módulo
         onModuleOpen(target);
       }
+      if (typeof collapseSidebarIfAutoHide === "function") {
+        collapseSidebarIfAutoHide(180);
+      }
     };
   });
 }
@@ -594,6 +666,8 @@ function onModuleOpen(moduleId) {
   } else if (moduleId === "module-stock-basic") {
     initStockBasicFilters();
     renderStockBasicTable();
+  } else if (moduleId === "module-baja-rotacion") {
+    initBajaRotacionModule();
   } else if (moduleId === "module-documentos") {
     renderDocumentsHistory();
   } else if (moduleId === "module-reservas") {
@@ -608,8 +682,8 @@ function onModuleOpen(moduleId) {
     initFacturacionModule();
   }
   
-  // Re-iniciar iconos de Lucide
-  lucide.createIcons();
+  // Re-iniciar iconos de Lucide solo dentro del módulo activo para máxima velocidad
+  refreshIconsIn(document.getElementById(moduleId));
 }
 
 // --- ACTUALIZACIÓN SUMMARY HEADER ---
@@ -2378,11 +2452,47 @@ document.getElementById("form-stock-exit").addEventListener("submit", async (e) 
     }
   }
 
+  const requiresMandatoryInvoice = currentExitItems.some(
+    item => item.category === "ME" || item.category === "Accesorios ME"
+  );
+
+  if (requiresMandatoryInvoice) {
+    const clNombre = document.getElementById("exit-client-nombre").value.trim().toUpperCase();
+    const clCedula = document.getElementById("exit-client-cedula").value.trim();
+    const clContacto = document.getElementById("exit-client-contacto").value.trim();
+
+    openVentaFacturaModal({
+      date,
+      warehouse: whGlobal,
+      pve,
+      items: currentExitItems.map(it => ({
+        ...it,
+        serials: Array.isArray(it.serials) ? [...it.serials] : []
+      })),
+      client,
+      clNombre,
+      clCedula,
+      clContacto,
+      carrier,
+      carrierGuide,
+      shippingCost,
+      seller,
+      channel,
+      mastershop,
+      facturaElectronica,
+      ean,
+      notes,
+      ventaNum
+    });
+    return;
+  }
+
   const folioNum = getNextFolio(State.salidas);
   const id = `SAL-${folioNum}`;
 
   State.salidas.push({ id, date, warehouse: whGlobal, pve, items: [...currentExitItems], client, carrier, carrierGuide, shippingCost, seller, channel, mastershop, facturaElectronica, ean, notes, ventaNum });
-  State.save();
+  invalidateInventoryCache();
+  State.save(['salidas']);
   updateSummaryWidget();
   resetStockExitForm();
   showCustomAlert(`✅ Salida ${id} procesada con éxito.`);
@@ -3045,6 +3155,8 @@ function renderStockBasicTable() {
     viewModeLabel.className = "badge badge-primary font-sm";
   }
 
+  const frag = document.createDocumentFragment();
+
   productsToDisplay.forEach(p => {
     let serialsTitle = "";
     if (p.category === "ME") {
@@ -3086,16 +3198,17 @@ function renderStockBasicTable() {
 
     const tr = document.createElement("tr");
     tr.innerHTML = `
-      <td>${p.photo ? `<img src="${p.photo}" class="stock-item-img" style="width:40px; height:40px; object-fit:cover; border-radius:4px;" alt="${p.name}">` : '<div style="width:40px; height:40px; background:#f1f5f9; border-radius:4px; display:flex; align-items:center; justify-content:center; color:#94a3b8;"><i data-lucide="image" style="width:20px; height:20px;"></i></div>'}</td>
+      <td>${p.photo ? `<img src="${p.photo}" loading="lazy" decoding="async" class="stock-item-img" style="width:40px; height:40px; object-fit:cover; border-radius:4px;" alt="${p.name}">` : '<div style="width:40px; height:40px; background:#f1f5f9; border-radius:4px; display:flex; align-items:center; justify-content:center; color:#94a3b8;"><i data-lucide="image" style="width:20px; height:20px;"></i></div>'}</td>
       <td class="font-bold">${p.name}<br><small class="text-slate-500">${p.sku}</small></td>
       <td><span class="badge badge-secondary">${p.category}</span></td>
       <td>${isConsolidated ? "GLOBAL" : warehousesToList.join(", ")}</td>
       <td>${htmlStock}</td>
     `;
-    tbody.appendChild(tr);
+    frag.appendChild(tr);
   });
 
-  lucide.createIcons();
+  tbody.appendChild(frag);
+  refreshIconsIn(tbody);
 }
 
 function applyStockBasicFilters() {
@@ -3316,40 +3429,51 @@ function renderStockProjectionsTable() {
       : `Vista Detallada por Bodega (${warehousesToList.join(", ") || "Ninguna"})`;
   }
 
-  // Función auxiliar: calcular datos de ventas para un producto en un conjunto de bodegas
+  // Pre-indexar ventas por SKU y Bodega en una sola pasada O(S) para máxima velocidad
+  const startDateVal = document.getElementById("stock-filter-start-date").value;
+  const endDateVal = document.getElementById("stock-filter-end-date").value;
+
+  let daysInterval = 90;
+  if (startDateVal && endDateVal) {
+    const start = new Date(startDateVal);
+    const end = new Date(endDateVal);
+    if (end >= start) {
+      const diffMs = end - start;
+      const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24)) + 1;
+      daysInterval = diffDays > 0 ? diffDays : 1;
+    } else {
+      daysInterval = 1;
+    }
+  }
+
+  const salesBySkuTotal = Object.create(null);
+  const salesBySkuWh = Object.create(null);
+  State.salidas.forEach(doc => {
+    if (!doc || !doc.items) return;
+    if (startDateVal && doc.date < startDateVal) return;
+    if (endDateVal && doc.date > endDateVal) return;
+    const wh = doc.warehouse || "";
+    doc.items.forEach(item => {
+      const q = Number(item.qty) || 0;
+      salesBySkuTotal[item.sku] = (salesBySkuTotal[item.sku] || 0) + q;
+      if (!salesBySkuWh[item.sku]) salesBySkuWh[item.sku] = Object.create(null);
+      salesBySkuWh[item.sku][wh] = (salesBySkuWh[item.sku][wh] || 0) + q;
+    });
+  });
+
   function calcSalesData(sku, warehouses) {
     let totalUnitsSold = 0;
-    const startDateVal = document.getElementById("stock-filter-start-date").value;
-    const endDateVal = document.getElementById("stock-filter-end-date").value;
-
-    State.salidas.forEach(doc => {
-      if ((warehouses === null || warehouses.includes(doc.warehouse)) && doc.items) {
-        // Filtrar por fecha
-        if (startDateVal && doc.date < startDateVal) return;
-        if (endDateVal && doc.date > endDateVal) return;
-
-        doc.items.forEach(item => {
-          if (item.sku === sku) {
-            totalUnitsSold += item.qty;
-          }
-        });
-      }
-    });
-
-    let daysInterval = 90; // Fallback
-    if (startDateVal && endDateVal) {
-      const start = new Date(startDateVal);
-      const end = new Date(endDateVal);
-      if (end >= start) {
-        const diffMs = end - start;
-        const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24)) + 1; // Incluir ambos días
-        daysInterval = diffDays > 0 ? diffDays : 1;
-      } else {
-        daysInterval = 1;
+    if (warehouses === null) {
+      totalUnitsSold = salesBySkuTotal[sku] || 0;
+    } else if (salesBySkuWh[sku]) {
+      for (let i = 0; i < warehouses.length; i++) {
+        totalUnitsSold += salesBySkuWh[sku][warehouses[i]] || 0;
       }
     }
     return { totalUnitsSold, daysInterval };
   }
+
+  const frag = document.createDocumentFragment();
 
   function buildProjectionRow(p, stockQty, warehouseLabel, salesWarehouses) {
     const { totalUnitsSold, daysInterval } = calcSalesData(p.sku, salesWarehouses);
@@ -3380,7 +3504,7 @@ function renderStockProjectionsTable() {
     }
 
     const photoImg = p.photo
-      ? `<img src="${p.photo}" class="table-img-thumb" style="width: 35px; height: 35px; object-fit: cover; border-radius: 4px;">`
+      ? `<img src="${p.photo}" loading="lazy" decoding="async" class="table-img-thumb" style="width: 35px; height: 35px; object-fit: cover; border-radius: 4px;">`
       : `<span class="text-muted font-sm">-</span>`;
 
     let serialsTitle = "";
@@ -3420,7 +3544,7 @@ function renderStockProjectionsTable() {
       <td class="${alertClass}">${limitBuyText}</td>
       <td><span class="badge badge-success">${suggestQty > 0 ? suggestQty + ' uds' : '-'}</span></td>
     `;
-    tbody.appendChild(tr);
+    frag.appendChild(tr);
   }
 
   productsToDisplay.forEach(p => {
@@ -3443,6 +3567,8 @@ function renderStockProjectionsTable() {
       });
     }
   });
+
+  tbody.appendChild(frag);
 }
 
 
@@ -4723,18 +4849,26 @@ function renderDocumentsHistory() {
         } else if (type === "Facturación" || type === "Facturacion") {
           State.facturacion = State.facturacion.filter(d => d.id !== id);
         }
+        invalidateInventoryCache();
         State.save();
         updateSummaryWidget();
         renderDocumentsHistory();
       }
     };
   });
-  lucide.createIcons();
+  refreshIconsIn(tbody);
 }
 
-// Buscar en historial
-document.getElementById("search-docs-input").addEventListener("input", renderDocumentsHistory);
-document.getElementById("search-docs-product").addEventListener("input", renderDocumentsHistory);
+// Buscar en historial con debounce fluido para evitar bloqueos al escribir rápido
+let _docsSearchDebounceTimer = null;
+function scheduleRenderDocumentsHistory() {
+  if (_docsSearchDebounceTimer) clearTimeout(_docsSearchDebounceTimer);
+  _docsSearchDebounceTimer = setTimeout(() => {
+    renderDocumentsHistory();
+  }, 110);
+}
+document.getElementById("search-docs-input").addEventListener("input", scheduleRenderDocumentsHistory);
+document.getElementById("search-docs-product").addEventListener("input", scheduleRenderDocumentsHistory);
 document.getElementById("filter-docs-type").onchange = renderDocumentsHistory;
 
 function openEditIngresoSerialsListModal(id, type = "Ingreso") {
@@ -7884,48 +8018,85 @@ let serialsModalCallback = null;
 let serialsTargetQty = 0;
 let serialsCurrentProduct = null;
 
-function getAvailableSerials(sku, warehouse) {
-  const serialsMap = {}; 
+function buildBaseSerialsIndex() {
+  const sig = getStateCountsSignature();
+  if (_serialsBaseCache && _serialsBaseBuiltAtRev === _invCacheRevision && _serialsBaseCountsSig === sig) {
+    return _serialsBaseCache;
+  }
+
+  const index = Object.create(null); // index[sku][warehouse] = Set<serial>
+  const ensureSet = (sku, wh) => {
+    if (!index[sku]) index[sku] = Object.create(null);
+    if (!index[sku][wh]) index[sku][wh] = new Set();
+    return index[sku][wh];
+  };
+
   State.ingresos.forEach(doc => {
-    if (doc.warehouse === warehouse) {
-      doc.items.forEach(item => {
-        if (item.sku === sku && item.serials) item.serials.forEach(s => serialsMap[s] = true);
-      });
-    }
+    const wh = doc.warehouse;
+    if (!wh || !doc.items) return;
+    doc.items.forEach(item => {
+      if (item.sku && item.serials && item.serials.length) {
+        const set = ensureSet(item.sku, wh);
+        item.serials.forEach(s => set.add(s));
+      }
+    });
   });
+
   State.traslados.forEach(doc => {
-    if (doc.destWarehouse === warehouse) {
-      doc.items.forEach(item => {
-        if (item.sku === sku && item.serials) item.serials.forEach(s => serialsMap[s] = true);
-      });
-    }
-    if (doc.originWarehouse === warehouse) {
-      doc.items.forEach(item => {
-        if (item.sku === sku && item.serials) item.serials.forEach(s => delete serialsMap[s]);
-      });
-    }
+    if (!doc.items) return;
+    const orig = doc.originWarehouse;
+    const dest = doc.destWarehouse;
+    doc.items.forEach(item => {
+      if (item.sku && item.serials && item.serials.length) {
+        if (orig && index[item.sku]?.[orig]) {
+          item.serials.forEach(s => index[item.sku][orig].delete(s));
+        }
+        if (dest) {
+          const destSet = ensureSet(item.sku, dest);
+          item.serials.forEach(s => destSet.add(s));
+        }
+      }
+    });
   });
+
   State.salidas.forEach(doc => {
-    if (doc.warehouse === warehouse) {
-      doc.items.forEach(item => {
-        if (item.sku === sku && item.serials) item.serials.forEach(s => delete serialsMap[s]);
-      });
-    }
+    const wh = doc.warehouse;
+    if (!wh || !doc.items) return;
+    doc.items.forEach(item => {
+      if (item.sku && item.serials && item.serials.length && index[item.sku]?.[wh]) {
+        item.serials.forEach(s => index[item.sku][wh].delete(s));
+      }
+    });
   });
-  
-  // Restar items ya añadidos en sesión
+
+  _serialsBaseCache = index;
+  _serialsBaseBuiltAtRev = _invCacheRevision;
+  _serialsBaseCountsSig = sig;
+  return index;
+}
+
+function getAvailableSerials(sku, warehouse) {
+  const baseIndex = buildBaseSerialsIndex();
+  const baseSet = baseIndex[sku]?.[warehouse];
+  if (!baseSet || baseSet.size === 0) return [];
+
+  const available = new Set(baseSet);
+
+  // Restar items ya añadidos en sesión activa
   currentExitItems.forEach(item => {
     if (item.warehouse === warehouse && item.sku === sku && item.serials) {
-      item.serials.forEach(s => delete serialsMap[s]);
+      item.serials.forEach(s => available.delete(s));
     }
   });
+  const transferOrigEl = document.getElementById("transfer-origin-wh");
+  const transferOrigWh = transferOrigEl ? transferOrigEl.value : "";
   currentTransferItems.forEach(item => {
-    if (document.getElementById("transfer-origin-wh").value === warehouse && item.sku === sku && item.serials) {
-      item.serials.forEach(s => delete serialsMap[s]);
+    if (transferOrigWh === warehouse && item.sku === sku && item.serials) {
+      item.serials.forEach(s => available.delete(s));
     }
   });
 
-  return Object.keys(serialsMap);
+  return Array.from(available);
 }
 
 function openAssignSerialsModal(p, qty, callback, existingSerials = []) {
@@ -8637,6 +8808,28 @@ window.loadFacturaIntoForm = function(id) {
 };
 
 
+function isMeOrAccesoriosProductDesc(desc) {
+  if (!desc) return false;
+  const target = String(desc).trim().toUpperCase();
+  const prod = State.products.find(p => p && String(p.name || "").trim().toUpperCase() === target);
+  return Boolean(prod && (prod.category === "ME" || prod.category === "Accesorios ME"));
+}
+
+function getNextFacturaConsecutivo(docType) {
+  const filtered = State.facturacion.filter(f => f.docType === docType);
+  let maxNum = 1000;
+  if (filtered.length > 0) {
+    const nums = filtered.map(f => {
+      const parts = String(f.id || "").split('-');
+      return parts.length > 1 ? parseInt(parts[1], 10) || 0 : 0;
+    });
+    maxNum = Math.max(1000, ...nums);
+  }
+  const nextNum = maxNum + 1;
+  const prefix = docType === "Cotización" ? "COT" : (docType === "Pre-Factura" ? "PRE" : "FAC");
+  return `${prefix}-${String(nextNum).padStart(4, "0")}`;
+}
+
 document.querySelectorAll(".btn-doc-type").forEach(btn => {
   btn.addEventListener("click", function() {
     const selectedType = this.getAttribute("data-type");
@@ -8645,6 +8838,12 @@ document.querySelectorAll(".btn-doc-type").forEach(btn => {
     } else if (editingFacturaId && selectedType !== currentFacturaType) {
       showCustomAlert(`Está editando el documento ${editingFacturaId} (${currentFacturaType}). Los cambios se guardan sobre el mismo consecutivo. Si desea crear un documento nuevo, haga clic en "Nuevo / Cancelar".`, "warning");
       return;
+    } else if (!editingFacturaId && selectedType === "Factura De Venta") {
+      const hasRestricted = facturacionItems.some(it => isMeOrAccesoriosProductDesc(it.desc));
+      if (hasRestricted) {
+        showCustomAlert("No se puede realizar una Factura de Venta de productos ME o Accesorios ME directamente en Facturación sin registrar la venta. Regístrela desde el módulo Ventas para emitir la factura inmediatamente.", "warning");
+        return;
+      }
     }
     document.querySelectorAll(".btn-doc-type").forEach(b => {
       b.classList.remove("btn-primary");
@@ -8654,6 +8853,7 @@ document.querySelectorAll(".btn-doc-type").forEach(btn => {
     this.classList.add("btn-primary");
     currentFacturaType = selectedType;
     updateFacturacionHeader();
+    renderFacturacionItems();
     updatePrintTemplate();
   });
 });
@@ -8661,18 +8861,7 @@ document.querySelectorAll(".btn-doc-type").forEach(btn => {
 function updateFacturacionHeader() {
   let consec = editingFacturaId;
   if (!consec) {
-    const filtered = State.facturacion.filter(f => f.docType === currentFacturaType);
-    let maxNum = 1000;
-    if (filtered.length > 0) {
-      const nums = filtered.map(f => {
-        const parts = f.id.split('-');
-        return parts.length > 1 ? parseInt(parts[1], 10) || 0 : 0;
-      });
-      maxNum = Math.max(1000, ...nums);
-    }
-    const nextNum = maxNum + 1;
-    const prefix = currentFacturaType === "Cotización" ? "COT" : (currentFacturaType === "Pre-Factura" ? "PRE" : "FAC");
-    consec = `${prefix}-${String(nextNum).padStart(4, "0")}`;
+    consec = getNextFacturaConsecutivo(currentFacturaType);
   }
   
   document.getElementById("facturacion-doc-title").innerHTML = `${currentFacturaType} No. <span id="facturacion-consecutivo">${consec}</span>`;
@@ -8716,8 +8905,15 @@ function renderFacturacionItems() {
   let subtotal = 0;
   let totalDcto = 0;
 
+  const blockDirectMeInvoice = currentFacturaType === "Factura De Venta" && !editingFacturaId && !isViewingFacturaReadOnly;
   const sortedProducts = [...State.products].sort((a, b) => a.name.localeCompare(b.name, 'es', { sensitivity: 'base' }));
-  const productOptions = sortedProducts.map(p => `<option value="${p.name}">${p.name}</option>`).join("");
+  const productOptions = sortedProducts.map(p => {
+    const isRestrictedMe = blockDirectMeInvoice && (p.category === "ME" || p.category === "Accesorios ME");
+    if (isRestrictedMe) {
+      return `<option value="${p.name}" disabled>${p.name} (Emitir desde módulo Ventas)</option>`;
+    }
+    return `<option value="${p.name}">${p.name}</option>`;
+  }).join("");
   const disabledAttr = isViewingFacturaReadOnly ? "disabled" : "";
 
   facturacionItems.forEach((item, index) => {
@@ -9236,6 +9432,14 @@ document.getElementById("form-facturacion").addEventListener("submit", async fun
   if (isEditingExisting && (!State.activeUser || State.activeUser.role !== "Administrador")) {
     showCustomAlert("Solo un usuario con rol Administrador puede modificar o eliminar una Cotización, Pre-Factura o Factura.", "error");
     return;
+  }
+
+  if (!isEditingExisting && currentFacturaType === "Factura De Venta") {
+    const hasRestrictedMe = facturacionItems.some(it => isMeOrAccesoriosProductDesc(it.desc));
+    if (hasRestrictedMe) {
+      showCustomAlert("No se puede realizar una Factura de Venta de productos ME o Accesorios ME en el módulo Facturación sin registrar primero la venta. Realice la salida en el módulo Ventas para generar la factura inmediatamente.", "error");
+      return;
+    }
   }
 
   const btnExportar = document.getElementById("btn-export-factura");
@@ -10052,4 +10256,743 @@ function showCustomConfirm(msg) {
     btnYes.addEventListener("click", onConfirm);
     btnNo.addEventListener("click", onCancel);
   });
+}
+
+// ==========================================================================
+// MENÚ LATERAL AUTO-OCULTABLE (ACTIVACIÓN AL ACERCAR PUNTERO A LA IZQUIERDA)
+// ==========================================================================
+let _sidebarHideTimer = null;
+let _sidebarAutoHideEnabled = localStorage.getItem("inv360_sidebar_autohide") !== "false";
+
+function collapseSidebarIfAutoHide(delayMs = 220) {
+  const appContainer = document.getElementById("app-container");
+  const sidebar = document.getElementById("app-sidebar");
+  if (!appContainer || !sidebar || !_sidebarAutoHideEnabled) return;
+  if (_sidebarHideTimer) clearTimeout(_sidebarHideTimer);
+  _sidebarHideTimer = setTimeout(() => {
+    if (_sidebarAutoHideEnabled) {
+      sidebar.classList.add("sidebar-collapsed");
+    }
+  }, delayMs);
+}
+
+function initAutoHideSidebar() {
+  const appContainer = document.getElementById("app-container");
+  const sidebar = document.getElementById("app-sidebar");
+  const edgeTrigger = document.getElementById("sidebar-edge-trigger");
+  const pinBtn = document.getElementById("btn-toggle-sidebar-autohide");
+  if (!appContainer || !sidebar || sidebar.dataset.autohideBound === "true") return;
+  sidebar.dataset.autohideBound = "true";
+
+  const syncSidebarMode = (initialCollapse = false) => {
+    appContainer.classList.toggle("sidebar-autohide", _sidebarAutoHideEnabled);
+    if (pinBtn) {
+      pinBtn.classList.toggle("active", _sidebarAutoHideEnabled);
+      pinBtn.title = _sidebarAutoHideEnabled
+        ? "Ocultación automática activa (clic para mantener fijo)"
+        : "Menú fijo (clic para activar ocultación automática)";
+    }
+    if (_sidebarAutoHideEnabled) {
+      if (initialCollapse) sidebar.classList.add("sidebar-collapsed");
+    } else {
+      if (_sidebarHideTimer) clearTimeout(_sidebarHideTimer);
+      sidebar.classList.remove("sidebar-collapsed");
+    }
+  };
+
+  const revealSidebar = () => {
+    if (_sidebarHideTimer) {
+      clearTimeout(_sidebarHideTimer);
+      _sidebarHideTimer = null;
+    }
+    sidebar.classList.remove("sidebar-collapsed");
+  };
+
+  if (edgeTrigger) {
+    edgeTrigger.addEventListener("mouseenter", revealSidebar);
+    edgeTrigger.addEventListener("mousemove", revealSidebar);
+    edgeTrigger.addEventListener("click", revealSidebar);
+  }
+
+  sidebar.addEventListener("mouseenter", revealSidebar);
+  sidebar.addEventListener("mouseleave", (e) => {
+    if (!_sidebarAutoHideEnabled) return;
+    if (edgeTrigger && e.relatedTarget && edgeTrigger.contains(e.relatedTarget)) return;
+    collapseSidebarIfAutoHide(240);
+  });
+
+  // Respaldo global cuando el puntero toca los primeros 10px del borde izquierdo
+  document.addEventListener("mousemove", (e) => {
+    if (!_sidebarAutoHideEnabled) return;
+    if (e.clientX <= 10 && sidebar.classList.contains("sidebar-collapsed")) {
+      revealSidebar();
+    }
+  }, { passive: true });
+
+  if (pinBtn) {
+    pinBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      _sidebarAutoHideEnabled = !_sidebarAutoHideEnabled;
+      localStorage.setItem("inv360_sidebar_autohide", String(_sidebarAutoHideEnabled));
+      syncSidebarMode(false);
+    });
+  }
+
+  syncSidebarMode(true);
+}
+
+// ==========================================================================
+// MÓDULO DE CONTROL DE PRODUCTOS DE BAJA ROTACIÓN
+// ==========================================================================
+function initBajaRotacionModule() {
+  const diasInput = document.getElementById("baja-rotacion-dias-input");
+  const saveBtn = document.getElementById("btn-save-baja-rotacion-dias");
+  const searchInput = document.getElementById("br-search-input");
+  const catSelect = document.getElementById("br-filter-category");
+  const whSelect = document.getElementById("br-filter-warehouse");
+  const onlyStockCheck = document.getElementById("br-only-with-stock");
+  if (!diasInput) return;
+
+  const configuredDays = Math.max(1, parseInt(State.bajaRotacionDias, 10) || 30);
+  diasInput.value = configuredDays;
+
+  if (whSelect) {
+    const prevWh = whSelect.value;
+    whSelect.innerHTML = `<option value="">Todas las bodegas</option>` +
+      (State.warehouses || []).map(w => `<option value="${w}">${w}</option>`).join("");
+    if (prevWh && (State.warehouses || []).includes(prevWh)) {
+      whSelect.value = prevWh;
+    }
+  }
+
+  const syncPresetHighlight = (daysVal) => {
+    document.querySelectorAll(".br-preset-btn").forEach(btn => {
+      btn.classList.toggle("active", parseInt(btn.getAttribute("data-days"), 10) === daysVal);
+    });
+  };
+  syncPresetHighlight(configuredDays);
+
+  const modEl = document.getElementById("module-baja-rotacion");
+  if (modEl && modEl.dataset.brBound !== "true") {
+    modEl.dataset.brBound = "true";
+
+    diasInput.addEventListener("input", () => {
+      const val = Math.max(1, parseInt(diasInput.value, 10) || 1);
+      syncPresetHighlight(val);
+      renderBajaRotacionTable();
+    });
+
+    diasInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        if (saveBtn) saveBtn.click();
+      }
+    });
+
+    document.querySelectorAll(".br-preset-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const d = parseInt(btn.getAttribute("data-days"), 10) || 30;
+        diasInput.value = d;
+        syncPresetHighlight(d);
+        renderBajaRotacionTable();
+      });
+    });
+
+    if (saveBtn) {
+      saveBtn.addEventListener("click", () => {
+        const newDays = Math.max(1, Math.min(3650, parseInt(diasInput.value, 10) || 30));
+        diasInput.value = newDays;
+        State.bajaRotacionDias = newDays;
+        State.save(['bajaRotacionDias']);
+        syncPresetHighlight(newDays);
+        renderBajaRotacionTable();
+        showCustomAlert(`✅ Tiempo de Baja Rotación establecido en ${newDays} días en el sistema.`, "success");
+      });
+    }
+
+    if (searchInput) {
+      searchInput.addEventListener("input", renderBajaRotacionTable);
+      searchInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          renderBajaRotacionTable();
+        }
+      });
+    }
+    if (catSelect) catSelect.addEventListener("change", renderBajaRotacionTable);
+    if (whSelect) whSelect.addEventListener("change", renderBajaRotacionTable);
+    if (onlyStockCheck) onlyStockCheck.addEventListener("change", renderBajaRotacionTable);
+  }
+
+  renderBajaRotacionTable();
+}
+
+function renderBajaRotacionTable() {
+  const tbody = document.querySelector("#table-baja-rotacion tbody");
+  if (!tbody) return;
+  tbody.innerHTML = "";
+
+  const diasInput = document.getElementById("baja-rotacion-dias-input");
+  const thresholdDays = Math.max(1, parseInt(diasInput?.value || State.bajaRotacionDias, 10) || 30);
+  const searchRaw = (document.getElementById("br-search-input")?.value || "").trim();
+  const catFilter = document.getElementById("br-filter-category")?.value || "";
+  const whFilter = document.getElementById("br-filter-warehouse")?.value || "";
+  const onlyWithStock = Boolean(document.getElementById("br-only-with-stock")?.checked);
+
+  const norm = str => str ? String(str).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase() : "";
+  const searchQ = norm(searchRaw);
+
+  const stockData = getInventoryStock();
+
+  // Pre-calcular última fecha de venta, total vendido y primer ingreso en O(S + I)
+  const lastSaleBySku = Object.create(null);
+  const totalSoldBySku = Object.create(null);
+  const firstEntryBySku = Object.create(null);
+
+  (State.salidas || []).forEach(doc => {
+    if (!doc || !doc.items || !doc.date) return;
+    if (whFilter && doc.warehouse !== whFilter) return;
+    const dStr = String(doc.date).slice(0, 10);
+    doc.items.forEach(it => {
+      if (!it || !it.sku) return;
+      totalSoldBySku[it.sku] = (totalSoldBySku[it.sku] || 0) + (Number(it.qty) || 0);
+      if (!lastSaleBySku[it.sku] || dStr > lastSaleBySku[it.sku]) {
+        lastSaleBySku[it.sku] = dStr;
+      }
+    });
+  });
+
+  (State.ingresos || []).forEach(doc => {
+    if (!doc || !doc.items || !doc.date) return;
+    if (whFilter && doc.warehouse !== whFilter) return;
+    const dStr = String(doc.date).slice(0, 10);
+    doc.items.forEach(it => {
+      if (!it || !it.sku) return;
+      if (!firstEntryBySku[it.sku] || dStr < firstEntryBySku[it.sku]) {
+        firstEntryBySku[it.sku] = dStr;
+      }
+    });
+  });
+
+  const now = new Date();
+  const todayMidnightMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const msPerDay = 1000 * 60 * 60 * 24;
+
+  const parseYmdMs = (ymd) => {
+    if (!ymd) return NaN;
+    const parts = ymd.split("-");
+    if (parts.length < 3) return NaN;
+    return new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10)).getTime();
+  };
+
+  const matchedRows = [];
+  let totalUnitsInmovilizadas = 0;
+  let neverSoldCount = 0;
+
+  (State.products || []).forEach(p => {
+    if (!p || !p.sku) return;
+    if (catFilter && p.category !== catFilter) return;
+    if (searchQ && !norm(p.name).includes(searchQ) && !norm(p.sku).includes(searchQ)) return;
+
+    const skuStockObj = stockData[p.sku] || {};
+    const stockQty = whFilter
+      ? (skuStockObj[whFilter] || 0)
+      : (State.warehouses || []).reduce((sum, w) => sum + (skuStockObj[w] || 0), 0);
+
+    if (onlyWithStock && stockQty <= 0) return;
+
+    const lastSaleDate = lastSaleBySku[p.sku] || null;
+    const firstEntryDate = firstEntryBySku[p.sku] || null;
+    const totalSold = totalSoldBySku[p.sku] || 0;
+
+    let daysWithoutSale = null;
+    let qualifies = false;
+
+    if (lastSaleDate) {
+      const saleMs = parseYmdMs(lastSaleDate);
+      daysWithoutSale = isNaN(saleMs) ? 0 : Math.max(0, Math.floor((todayMidnightMs - saleMs) / msPerDay));
+      qualifies = daysWithoutSale >= thresholdDays;
+    } else if (firstEntryDate) {
+      const entryMs = parseYmdMs(firstEntryDate);
+      daysWithoutSale = isNaN(entryMs) ? thresholdDays : Math.max(0, Math.floor((todayMidnightMs - entryMs) / msPerDay));
+      qualifies = daysWithoutSale >= thresholdDays;
+    } else {
+      // Producto creado sin ingresos ni ventas aún: califica si nunca se ha vendido
+      daysWithoutSale = null;
+      qualifies = true;
+    }
+
+    if (!qualifies) return;
+
+    totalUnitsInmovilizadas += Math.max(0, stockQty);
+    if (!lastSaleDate) neverSoldCount++;
+
+    const whDist = whFilter
+      ? `${whFilter}: <strong>${stockQty}</strong>`
+      : ((State.warehouses || [])
+          .filter(w => (skuStockObj[w] || 0) > 0)
+          .map(w => `${w}: <strong>${skuStockObj[w]}</strong>`)
+          .join(" | ") || '<span class="text-muted">Sin existencias</span>');
+
+    matchedRows.push({
+      product: p,
+      stockQty,
+      lastSaleDate,
+      firstEntryDate,
+      daysWithoutSale,
+      totalSold,
+      whDist,
+      sortScore: lastSaleDate ? daysWithoutSale : (daysWithoutSale !== null ? 100000 + daysWithoutSale : 999999)
+    });
+  });
+
+  // Ordenar: primero los que llevan más tiempo sin venderse / nunca vendidos
+  matchedRows.sort((a, b) => b.sortScore - a.sortScore || b.stockQty - a.stockQty);
+
+  const elTotalProds = document.getElementById("br-kpi-total-prods");
+  const elTotalUnits = document.getElementById("br-kpi-total-units");
+  const elNeverSold = document.getElementById("br-kpi-never-sold");
+  const elThreshold = document.getElementById("br-kpi-threshold-label");
+  const elBadge = document.getElementById("br-results-badge");
+
+  if (elTotalProds) elTotalProds.textContent = matchedRows.length.toLocaleString("es-CO");
+  if (elTotalUnits) elTotalUnits.textContent = totalUnitsInmovilizadas.toLocaleString("es-CO");
+  if (elNeverSold) elNeverSold.textContent = neverSoldCount.toLocaleString("es-CO");
+  if (elThreshold) elThreshold.textContent = `${State.bajaRotacionDias || 30} días`;
+  if (elBadge) elBadge.textContent = `${matchedRows.length} producto${matchedRows.length === 1 ? "" : "s"} (>= ${thresholdDays} días)`;
+
+  if (matchedRows.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="8" class="text-center text-muted" style="padding: 24px;">No hay productos que superen los ${thresholdDays} días sin ventas con los filtros seleccionados.</td></tr>`;
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  matchedRows.forEach(row => {
+    const p = row.product;
+    const photoHtml = p.photo
+      ? `<img src="${p.photo}" loading="lazy" decoding="async" style="width: 38px; height: 38px; object-fit: cover; border-radius: 6px;" alt="${p.name}">`
+      : `<span class="text-muted font-sm">—</span>`;
+
+    const lastSaleHtml = row.lastSaleDate
+      ? `<span class="text-bold">${row.lastSaleDate}</span>`
+      : (row.firstEntryDate
+          ? `<span class="badge badge-danger">Sin ventas</span><br><small class="text-muted">Ingreso: ${row.firstEntryDate}</small>`
+          : `<span class="badge badge-danger">Sin ventas</span>`);
+
+    let daysBadgeClass = "badge-warning";
+    let daysLabel = "";
+    if (!row.lastSaleDate && row.daysWithoutSale === null) {
+      daysBadgeClass = "badge-danger";
+      daysLabel = "Nunca vendido";
+    } else if (!row.lastSaleDate) {
+      daysBadgeClass = "badge-danger";
+      daysLabel = `${row.daysWithoutSale} días (sin ventas)`;
+    } else if (row.daysWithoutSale >= thresholdDays * 2 || row.daysWithoutSale >= 90) {
+      daysBadgeClass = "badge-danger";
+      daysLabel = `${row.daysWithoutSale} días`;
+    } else {
+      daysBadgeClass = "badge-warning";
+      daysLabel = `${row.daysWithoutSale} días`;
+    }
+
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td>${photoHtml}</td>
+      <td>
+        <span class="text-bold">${p.name}</span><br>
+        <small class="text-muted">${p.sku}</small>
+      </td>
+      <td><span class="badge badge-teal">${p.category}</span></td>
+      <td class="font-sm">${row.whDist}</td>
+      <td class="text-center"><span class="badge ${row.stockQty > 0 ? 'badge-primary' : 'badge-secondary'} font-md">${row.stockQty.toLocaleString("es-CO")}</span></td>
+      <td class="text-center">${lastSaleHtml}</td>
+      <td class="text-center"><span class="badge ${daysBadgeClass}">${daysLabel}</span></td>
+      <td class="text-center text-bold">${row.totalSold.toLocaleString("es-CO")} uds</td>
+    `;
+    frag.appendChild(tr);
+  });
+
+  tbody.appendChild(frag);
+}
+
+// ==========================================================================
+// FLUJO OBLIGATORIO VENTAS -> VENTANA EMERGENTE FACTURA DE VENTA (ME / ACCESORIOS ME)
+// ==========================================================================
+let _pendingVentaFacturaDraft = null;
+let _vfModalItems = [];
+let _isProcessingVentaFactura = false;
+
+function renderVentaFacturaModalItems() {
+  const tbody = document.querySelector("#table-vf-items tbody");
+  if (!tbody) return;
+  tbody.innerHTML = "";
+
+  let subtotal = 0;
+  let totalDcto = 0;
+
+  _vfModalItems.forEach((it, idx) => {
+    const lineSub = it.qty * it.unitPrice;
+    const lineDcto = it.qty * it.discount;
+    const lineTotal = lineSub - lineDcto;
+    subtotal += lineSub;
+    totalDcto += lineDcto;
+
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td style="text-align: center; vertical-align: middle; font-weight: 700;">${it.qty}</td>
+      <td style="vertical-align: middle;">
+        <span style="font-weight: 600;">${it.desc}</span><br>
+        <small class="text-muted">${it.sku}</small>
+      </td>
+      <td style="vertical-align: middle;"><span class="badge badge-teal">${it.category}</span></td>
+      <td style="vertical-align: middle;">
+        <input type="text" class="form-control vf-item-price" data-index="${idx}" inputmode="numeric" autocomplete="off"
+          value="${it.unitPrice ? Math.round(it.unitPrice).toLocaleString('es-CO') : ''}" placeholder="0">
+      </td>
+      <td style="vertical-align: middle;">
+        <input type="text" class="form-control vf-item-dcto" data-index="${idx}" inputmode="numeric" autocomplete="off"
+          value="${it.discount ? Math.round(it.discount).toLocaleString('es-CO') : ''}" placeholder="0">
+      </td>
+      <td style="vertical-align: middle; text-align: right; font-weight: 700;" id="vf-line-total-${idx}">
+        $ ${Math.round(lineTotal).toLocaleString("es-CO")}
+      </td>
+    `;
+    tbody.appendChild(tr);
+  });
+
+  const updateVfTotals = () => {
+    let sub = 0;
+    let dct = 0;
+    _vfModalItems.forEach((it, idx) => {
+      const lt = it.qty * (it.unitPrice - it.discount);
+      sub += it.qty * it.unitPrice;
+      dct += it.qty * it.discount;
+      const cell = document.getElementById(`vf-line-total-${idx}`);
+      if (cell) cell.textContent = `$ ${Math.round(lt).toLocaleString("es-CO")}`;
+    });
+    const tot = sub - dct;
+    document.getElementById("vf-subtotal").textContent = `$ ${Math.round(sub).toLocaleString("es-CO")}`;
+    document.getElementById("vf-descuento").textContent = `$ ${Math.round(dct).toLocaleString("es-CO")}`;
+    document.getElementById("vf-total-pagar").textContent = `$ ${Math.round(tot).toLocaleString("es-CO")}`;
+  };
+
+  tbody.querySelectorAll(".vf-item-price").forEach(inp => {
+    inp.addEventListener("input", function() {
+      formatFacturacionNumInput(this);
+      const idx = parseInt(this.getAttribute("data-index"), 10);
+      _vfModalItems[idx].unitPrice = getUnformattedFacturacionNum(this.value);
+      updateVfTotals();
+    });
+  });
+
+  tbody.querySelectorAll(".vf-item-dcto").forEach(inp => {
+    inp.addEventListener("input", function() {
+      formatFacturacionNumInput(this);
+      const idx = parseInt(this.getAttribute("data-index"), 10);
+      _vfModalItems[idx].discount = getUnformattedFacturacionNum(this.value);
+      updateVfTotals();
+    });
+  });
+
+  updateVfTotals();
+}
+
+function initVentaFacturaModalBindings() {
+  const modal = document.getElementById("modal-venta-factura");
+  if (!modal || modal.dataset.vfBound === "true") return;
+  modal.dataset.vfBound = "true";
+
+  const deptoSelect = document.getElementById("vf-departamento");
+  const ciudadSelect = document.getElementById("vf-ciudad");
+  const nitInput = document.getElementById("vf-nit");
+  const telInput = document.getElementById("vf-telefono");
+  const toggleGarantia = document.getElementById("vf-toggle-garantia");
+  const toggleFE = document.getElementById("vf-toggle-fe");
+  const toggleRet = document.getElementById("vf-toggle-retencion");
+  const feWrap = document.getElementById("vf-fe-number-wrap");
+  const feNumInput = document.getElementById("vf-fe-number");
+  const retWrap = document.getElementById("vf-retencion-wrap");
+  const obsInput = document.getElementById("vf-observaciones");
+
+  const FE_PREFIX = "Aplica para Factura Electrónica:";
+  const feLineRegex = /Aplica para Factura Electrónica:\s*(.*)/i;
+  const RET_TEXT = "Cliente Exige Retención: SÍ";
+
+  if (deptoSelect && typeof COLOMBIA_GEODATA !== "undefined") {
+    deptoSelect.innerHTML = `<option value="">Seleccione Depto...</option>` +
+      Object.keys(COLOMBIA_GEODATA).sort().map(d => `<option value="${d}">${d}</option>`).join("");
+
+    deptoSelect.addEventListener("change", function() {
+      if (this.value && COLOMBIA_GEODATA[this.value]) {
+        ciudadSelect.innerHTML = `<option value="">Seleccione Ciudad...</option>` +
+          [...COLOMBIA_GEODATA[this.value]].sort().map(c => `<option value="${c}">${c}</option>`).join("");
+        ciudadSelect.disabled = false;
+      } else {
+        ciudadSelect.innerHTML = `<option value="">Seleccione Ciudad...</option>`;
+        ciudadSelect.disabled = true;
+      }
+    });
+  }
+
+  if (nitInput) {
+    nitInput.addEventListener("input", function() {
+      formatFacturacionNumInput(this);
+    });
+  }
+
+  if (telInput) {
+    telInput.addEventListener("input", function() {
+      this.value = this.value.replace(/\D/g, "").slice(0, 12);
+    });
+  }
+
+  const syncFeLineInObs = () => {
+    if (!obsInput) return;
+    let cur = obsInput.value;
+    if (toggleFE && toggleFE.checked) {
+      const numTxt = (feNumInput?.value || "").trim() || "PENDIENTE";
+      const feLine = `${FE_PREFIX} ${numTxt}`;
+      if (feLineRegex.test(cur)) {
+        cur = cur.replace(feLineRegex, feLine);
+      } else {
+        cur = cur.trim() ? `${cur.trim()}\n${feLine}` : feLine;
+      }
+    } else {
+      cur = cur.replace(feLineRegex, "").replace(/\n\s*\n/g, "\n").trim();
+    }
+    obsInput.value = cur;
+  };
+
+  if (toggleGarantia && obsInput) {
+    toggleGarantia.addEventListener("change", function() {
+      let cur = obsInput.value;
+      if (this.checked) {
+        if (!cur.includes(GARANTIA_NOTA_TEXT)) {
+          obsInput.value = cur.trim() ? `${cur.trim()}\n\n${GARANTIA_NOTA_TEXT}` : GARANTIA_NOTA_TEXT;
+        }
+      } else {
+        obsInput.value = cur.replace(GARANTIA_NOTA_TEXT, "").trim();
+      }
+    });
+  }
+
+  if (toggleFE) {
+    toggleFE.addEventListener("change", function() {
+      if (feWrap) feWrap.classList.toggle("hidden", !this.checked);
+      if (retWrap) retWrap.classList.toggle("hidden", !this.checked);
+      if (!this.checked && toggleRet) {
+        toggleRet.checked = false;
+        if (obsInput && obsInput.value.includes(RET_TEXT)) {
+          obsInput.value = obsInput.value.replace(RET_TEXT, "").trim();
+        }
+      }
+      syncFeLineInObs();
+    });
+  }
+
+  if (feNumInput) {
+    feNumInput.addEventListener("input", syncFeLineInObs);
+  }
+
+  if (toggleRet && obsInput) {
+    toggleRet.addEventListener("change", function() {
+      let cur = obsInput.value;
+      if (this.checked) {
+        if (!cur.includes(RET_TEXT)) {
+          obsInput.value = cur.trim() ? `${cur.trim()}\n${RET_TEXT}` : RET_TEXT;
+        }
+      } else {
+        obsInput.value = cur.replace(RET_TEXT, "").trim();
+      }
+    });
+  }
+
+  const cancelAndReturnToVentas = () => {
+    if (_isProcessingVentaFactura) return;
+    _pendingVentaFacturaDraft = null;
+    modal.classList.add("hidden");
+    showCustomAlert("⚠️ La salida no fue procesada. Recuerde que no se puede realizar una venta de ME o Accesorios ME sin emitir su Factura de Venta.", "warning");
+  };
+
+  document.getElementById("btn-close-venta-factura")?.addEventListener("click", cancelAndReturnToVentas);
+  document.getElementById("btn-cancel-venta-factura")?.addEventListener("click", cancelAndReturnToVentas);
+
+  document.getElementById("form-venta-factura")?.addEventListener("submit", async function(e) {
+    e.preventDefault();
+    if (_isProcessingVentaFactura || !_pendingVentaFacturaDraft) return;
+
+    const fecha = document.getElementById("vf-fecha").value;
+    const nombre = document.getElementById("vf-nombre").value.trim().toUpperCase();
+    const nit = document.getElementById("vf-nit").value.trim().toUpperCase();
+    const telefono = document.getElementById("vf-telefono").value.trim();
+    const departamento = document.getElementById("vf-departamento").value;
+    const ciudad = document.getElementById("vf-ciudad").value;
+    const direccion = document.getElementById("vf-direccion").value.trim().toUpperCase();
+    const correo = document.getElementById("vf-correo").value.trim().toUpperCase();
+    const observaciones = document.getElementById("vf-observaciones").value.trim().toUpperCase();
+
+    if (!fecha || !nombre || !nit || !telefono || !departamento || !ciudad || !direccion) {
+      showCustomAlert("Complete todos los campos obligatorios (*) de la Factura de Venta (incluyendo Departamento, Ciudad y Dirección).", "warning");
+      return;
+    }
+
+    const submitBtn = document.getElementById("btn-submit-venta-factura");
+    _isProcessingVentaFactura = true;
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.innerHTML = `<svg class="spin" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg> Emitiendo Factura y Venta...`;
+    }
+
+    try {
+      const draft = _pendingVentaFacturaDraft;
+      const salId = `SAL-${getNextFolio(State.salidas)}`;
+      const facId = getNextFacturaConsecutivo("Factura De Venta");
+
+      let totalFactura = 0;
+      const facturaItems = _vfModalItems.map((it, idx) => {
+        const unitPrice = Number(it.unitPrice) || 0;
+        const discount = Number(it.discount) || 0;
+        totalFactura += it.qty * (unitPrice - discount);
+        if (draft.items[idx]) {
+          draft.items[idx].price = Math.max(0, unitPrice - discount);
+        }
+        return {
+          qty: it.qty,
+          desc: String(it.desc || "").trim().toUpperCase(),
+          unitPrice: unitPrice,
+          discount: discount
+        };
+      });
+
+      const updatedClientSummary = `Nombre: ${nombre} | Cédula: ${nit} | Contacto: ${telefono}`;
+
+      const salidaDoc = {
+        id: salId,
+        date: fecha,
+        warehouse: draft.warehouse,
+        pve: draft.pve,
+        items: draft.items,
+        client: updatedClientSummary,
+        carrier: draft.carrier,
+        carrierGuide: draft.carrierGuide,
+        shippingCost: draft.shippingCost,
+        seller: draft.seller,
+        channel: draft.channel,
+        mastershop: draft.mastershop,
+        facturaElectronica: toggleFE && toggleFE.checked ? "Si" : draft.facturaElectronica,
+        ean: draft.ean,
+        notes: draft.notes,
+        ventaNum: draft.ventaNum,
+        facturaId: facId
+      };
+
+      const facturaDoc = {
+        id: facId,
+        date: fecha,
+        docType: "Factura De Venta",
+        salidaId: salId,
+        client: nombre,
+        nit: nit,
+        direccion: direccion,
+        telefono: telefono,
+        departamento: departamento,
+        ciudad: ciudad,
+        correo: correo,
+        observaciones: observaciones,
+        items: facturaItems,
+        total: totalFactura
+      };
+
+      const pdfFilename = `Factura De Venta_${facId}_${nombre}.pdf`;
+      await exportFacturaVectorPDF(facturaDoc, pdfFilename);
+
+      State.salidas.push(salidaDoc);
+      State.facturacion.push(facturaDoc);
+      invalidateInventoryCache();
+      State.save(['salidas', 'facturacion']);
+      updateSummaryWidget();
+
+      modal.classList.add("hidden");
+      _pendingVentaFacturaDraft = null;
+      resetStockExitForm();
+
+      showCustomAlert(`✅ Salida ${salId} y Factura de Venta ${facId} generadas y exportadas en PDF con éxito.`, "success");
+    } catch (err) {
+      console.error("Error al procesar salida y factura ME:", err);
+      showCustomAlert("Ocurrió un error al generar el PDF de la factura. Verifique los datos e intente nuevamente.", "error");
+    } finally {
+      _isProcessingVentaFactura = false;
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Generar y Exportar Factura PDF`;
+      }
+    }
+  });
+}
+
+function openVentaFacturaModal(draft) {
+  initVentaFacturaModalBindings();
+  _pendingVentaFacturaDraft = draft;
+
+  const modal = document.getElementById("modal-venta-factura");
+  if (!modal) return;
+
+  const consec = getNextFacturaConsecutivo("Factura De Venta");
+  document.getElementById("vf-consecutivo").textContent = consec;
+  document.getElementById("vf-fecha").value = draft.date || new Date().toISOString().split("T")[0];
+  document.getElementById("vf-nombre").value = draft.clNombre || "";
+
+  const nitInput = document.getElementById("vf-nit");
+  nitInput.value = (draft.clCedula || "").replace(/\D/g, "");
+  formatFacturacionNumInput(nitInput);
+
+  document.getElementById("vf-telefono").value = (draft.clContacto || "").replace(/\D/g, "").slice(0, 12);
+  document.getElementById("vf-departamento").value = "";
+  const ciudadSelect = document.getElementById("vf-ciudad");
+  ciudadSelect.innerHTML = `<option value="">Seleccione Ciudad...</option>`;
+  ciudadSelect.disabled = true;
+  document.getElementById("vf-direccion").value = "";
+  document.getElementById("vf-correo").value = "";
+
+  // Preparar toggles y observaciones iniciales
+  const toggleGarantia = document.getElementById("vf-toggle-garantia");
+  const toggleFE = document.getElementById("vf-toggle-fe");
+  const toggleRet = document.getElementById("vf-toggle-retencion");
+  const feWrap = document.getElementById("vf-fe-number-wrap");
+  const feNumInput = document.getElementById("vf-fe-number");
+  const retWrap = document.getElementById("vf-retencion-wrap");
+  const obsInput = document.getElementById("vf-observaciones");
+
+  if (toggleGarantia) toggleGarantia.checked = false;
+  if (toggleRet) toggleRet.checked = false;
+  if (feNumInput) feNumInput.value = "";
+
+  const initialNotes = [];
+  if (draft.ean) initialNotes.push(`SERIALES / EAN: ${draft.ean}`);
+  if (draft.notes) initialNotes.push(draft.notes);
+  if (obsInput) obsInput.value = initialNotes.join("\n");
+
+  const wantsFE = draft.facturaElectronica === "Si";
+  if (toggleFE) {
+    toggleFE.checked = wantsFE;
+    if (feWrap) feWrap.classList.toggle("hidden", !wantsFE);
+    if (retWrap) retWrap.classList.toggle("hidden", !wantsFE);
+    if (wantsFE) toggleFE.dispatchEvent(new Event("change"));
+  }
+
+  _vfModalItems = (draft.items || []).map(it => ({
+    sku: it.sku,
+    category: it.category,
+    qty: Number(it.qty) || 1,
+    desc: it.name || it.sku,
+    unitPrice: Number(it.price) || 0,
+    discount: 0
+  }));
+  renderVentaFacturaModalItems();
+
+  modal.classList.remove("hidden");
+  refreshIconsIn(modal);
+  setTimeout(() => {
+    document.getElementById("vf-departamento")?.focus();
+  }, 50);
 }

@@ -1930,3 +1930,160 @@ body.dark-mode input[type="file"]::file-selector-button:hover {
   box-shadow: 0 0 0 3px rgba(1, 140, 140, 0.15);
 }
 
+/* ==========================================================================
+   MENÚ LATERAL AUTO-OCULTABLE (HOVER EN COSTADO IZQUIERDO)
+   ========================================================================== */
+.sidebar-logo-container {
+  position: relative;
+}
+
+.sidebar-pin-btn {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  border: 1px solid var(--border-sidebar);
+  background: var(--bg-primary);
+  color: var(--text-sidebar-muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: var(--transition-fast);
+  z-index: 5;
+}
+
+.sidebar-pin-btn:hover,
+.sidebar-pin-btn.active {
+  color: var(--primary);
+  border-color: var(--primary);
+  background: var(--primary-light);
+}
+
+.sidebar-pin-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+.sidebar-edge-trigger {
+  display: none;
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 16px;
+  height: 100vh;
+  z-index: 998;
+  cursor: pointer;
+  align-items: center;
+  justify-content: flex-start;
+}
+
+.sidebar-edge-pill {
+  width: 5px;
+  height: 76px;
+  border-radius: 0 6px 6px 0;
+  background: var(--primary);
+  opacity: 0.55;
+  box-shadow: 2px 0 8px rgba(1, 140, 140, 0.35);
+  transition: opacity 0.2s ease, width 0.2s ease;
+}
+
+.sidebar-edge-trigger:hover .sidebar-edge-pill {
+  opacity: 1;
+  width: 7px;
+}
+
+.app-layout.sidebar-autohide .sidebar-edge-trigger {
+  display: flex;
+}
+
+.app-layout.sidebar-autohide .sidebar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  height: 100vh;
+  z-index: 1000;
+  box-shadow: 10px 0 30px rgba(15, 23, 42, 0.18);
+  transition: transform 0.24s cubic-bezier(0.4, 0, 0.2, 1);
+  will-change: transform;
+}
+
+.app-layout.sidebar-autohide .sidebar.sidebar-collapsed {
+  transform: translateX(-102%);
+  box-shadow: none;
+  pointer-events: none;
+}
+
+.app-layout.sidebar-autohide .main-content {
+  width: 100vw;
+  padding-left: 6px;
+}
+
+/* ==========================================================================
+   MÓDULO BAJA ROTACIÓN & MODAL FACTURA EN VENTAS
+   ========================================================================== */
+.baja-rotacion-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 16px;
+  margin-bottom: 20px;
+}
+
+.br-kpi-card {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.br-kpi-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  letter-spacing: 0.03em;
+}
+
+.br-kpi-value {
+  font-size: 1.75rem;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.br-kpi-sub {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.br-preset-btn.active {
+  background-color: var(--primary) !important;
+  color: #ffffff !important;
+  border-color: var(--primary) !important;
+}
+
+.modal-venta-factura-card {
+  width: 96% !important;
+  max-width: 960px !important;
+}
+
+@media (max-width: 1024px) {
+  .baja-rotacion-kpis {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .br-filters-grid {
+    grid-template-columns: 1fr 1fr !important;
+  }
+}
+
+@media (max-width: 640px) {
+  .baja-rotacion-kpis {
+    grid-template-columns: 1fr;
+  }
+  .br-filters-grid {
+    grid-template-columns: 1fr !important;
+  }
+}
+
+

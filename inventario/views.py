@@ -303,6 +303,10 @@ def init_state(request):
             state['pedidosAccesorios'] = []
             state['rotulos'] = []
             state['simulations'] = []
+            state['bajaRotacionDias'] = 30
+
+        if 'bajaRotacionDias' not in state or not state['bajaRotacionDias']:
+            state['bajaRotacionDias'] = 30
 
         return JsonResponse(state)
     except Exception as e:
@@ -370,6 +374,21 @@ def api_resource(request, resource_name, resource_id=None):
                 if not active_user or not isinstance(active_user.data, dict) or active_user.data.get('role') != 'Administrador':
                     return JsonResponse({'error': 'Solo un Administrador puede modificar este documento'}, status=403)
 
+            # Regla de negocio: No permitir crear Factura De Venta de productos ME / Accesorios ME sin venta asociada (salidaId)
+            if resource_name == 'facturacion' and existing_obj is None and isinstance(data, dict):
+                if data.get('docType') == 'Factura De Venta' and not data.get('salidaId'):
+                    doc_items = data.get('items') or []
+                    if doc_items:
+                        me_names = set()
+                        for p_data in Product.objects.only('data').values_list('data', flat=True):
+                            if isinstance(p_data, dict) and p_data.get('category') in ('ME', 'Accesorios ME'):
+                                me_names.add(str(p_data.get('name', '')).strip().upper())
+                        for it in doc_items:
+                            if isinstance(it, dict) and str(it.get('desc', '')).strip().upper() in me_names:
+                                return JsonResponse({
+                                    'error': 'No se puede generar una Factura de Venta de productos ME o Accesorios ME sin registrar primero la venta en el módulo Ventas.'
+                                }, status=400)
+
             # Detectar cambio de privilegios o contraseña en usuarios para rotar/revocar sesiones (Anti-Fixation)
             privilege_changed = False
             if resource_name == 'users' and existing_obj and isinstance(existing_obj.data, dict) and isinstance(data, dict):
@@ -419,7 +438,7 @@ def sync_metadata(request):
     try:
         raw_state = json.loads(request.body)
         new_state = validate_and_sanitize_payload(raw_state)
-        extra_keys = ['backup', 'backupsLog', 'pedidosAccesorios', 'rotulos', 'simulations']
+        extra_keys = ['backup', 'backupsLog', 'pedidosAccesorios', 'rotulos', 'simulations', 'bajaRotacionDias']
         meta_data = {}
         for key in extra_keys:
             if key in new_state:
@@ -428,7 +447,7 @@ def sync_metadata(request):
         existing_meta = AppUser.objects.only('data').filter(id='SYSTEM_METADATA').first()
         if existing_meta and isinstance(existing_meta.data, dict):
             for key in extra_keys:
-                if key in existing_meta.data and (key not in meta_data or meta_data[key] is None or meta_data[key] == []):
+                if key in existing_meta.data and (key not in meta_data or meta_data[key] is None):
                     meta_data[key] = existing_meta.data[key]
 
         AppUser.objects.update_or_create(
