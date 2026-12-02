@@ -4,6 +4,7 @@ from . import views
 urlpatterns = [
     # Ruta específica para Django REST Framework (debe ir arriba para tener prioridad)
     path('products/drf/', views.ProductListCreateView.as_view(), name='product-list-drf'),
+    path('products/update-consistent', views.update_product_consistent_view, name='product-update-consistent'),
 
     # Rutas de autenticación, control de sesiones y sincronización
     path('auth/login', views.login_view, name='login'),

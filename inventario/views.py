@@ -2,6 +2,7 @@ import json
 import re
 from functools import wraps
 from urllib.parse import unquote
+from django.db import transaction
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
@@ -313,6 +314,220 @@ def init_state(request):
         return JsonResponse({'error': str(e)}, status=500)
 
 
+def _validate_product_uniqueness(new_sku: str, new_barcode: str, exclude_sku: str = "") -> str:
+    norm_new_sku = str(new_sku or "").strip().upper()
+    norm_barcode = str(new_barcode or "").strip()
+    norm_exclude = str(exclude_sku or "").strip().upper()
+
+    for prod_obj in Product.objects.only('id', 'data'):
+        rec_id_upper = str(prod_obj.id or "").strip().upper()
+        pdata = prod_obj.data if isinstance(prod_obj.data, dict) else {}
+        rec_sku_upper = str(pdata.get('sku', '') or prod_obj.id or '').strip().upper()
+
+        if norm_exclude and (rec_id_upper == norm_exclude or rec_sku_upper == norm_exclude):
+            continue
+
+        if norm_new_sku and (rec_id_upper == norm_new_sku or rec_sku_upper == norm_new_sku):
+            return f"El SKU '{norm_new_sku}' ya pertenece a otro producto registrado."
+
+        rec_barcode = str(pdata.get('barcode', '') or '').strip()
+        if norm_barcode and rec_barcode and rec_barcode == norm_barcode:
+            other_name = pdata.get('name') or rec_sku_upper
+            return f"El código EAN '{norm_barcode}' ya está asignado al producto '{other_name}' ({rec_sku_upper})."
+
+    return ""
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+@require_auth
+def update_product_consistent_view(request):
+    """
+    Actualiza atómicamente un producto existente (permitiendo conservar su propio SKU/EAN
+    o cambiarlos si no colisionan con otro producto) y propaga los cambios en todas las
+    tablas operativas dependientes respetando la integridad histórica de Facturación.
+    """
+    try:
+        raw_body = json.loads(request.body) if request.body else {}
+        body = validate_and_sanitize_payload(raw_body)
+        if not isinstance(body, dict):
+            return JsonResponse({'error': 'Payload inválido.'}, status=400)
+
+        old_sku = str(body.get('old_sku') or '').strip().upper()
+        prod_data = body.get('product')
+        if not old_sku or not isinstance(prod_data, dict):
+            return JsonResponse({'error': 'Se requiere old_sku y los datos del producto.'}, status=400)
+
+        new_sku = str(prod_data.get('sku') or '').strip().upper()
+        new_barcode = str(prod_data.get('barcode') or '').strip()
+        new_name = str(prod_data.get('name') or '').strip()
+        new_category = str(prod_data.get('category') or '').strip()
+
+        if not new_sku or not new_name:
+            return JsonResponse({'error': 'SKU y Nombre son obligatorios.'}, status=400)
+
+        prod_data['sku'] = new_sku
+        prod_data['barcode'] = new_barcode
+        prod_data['name'] = new_name
+
+        with transaction.atomic():
+            dup_err = _validate_product_uniqueness(new_sku, new_barcode, exclude_sku=old_sku)
+            if dup_err:
+                return JsonResponse({'error': dup_err}, status=400)
+
+            existing_prod = Product.objects.filter(id__iexact=old_sku).first()
+            old_data = existing_prod.data if (existing_prod and isinstance(existing_prod.data, dict)) else {}
+            old_barcode = str(old_data.get('barcode') or '').strip()
+            old_name = str(old_data.get('name') or '').strip()
+
+            # Preservar atributos complementarios (ej. precio/garantía de Información Productos)
+            merged_prod = dict(old_data)
+            merged_prod.update(prod_data)
+
+            if existing_prod and str(existing_prod.id) != new_sku:
+                existing_prod.delete()
+
+            Product.objects.update_or_create(
+                id=new_sku,
+                defaults={'data': merged_prod}
+            )
+
+            # 1. Propagar en Ingreso, Salida y Traslado (stock, seriales y reportes operativos)
+            for mov_model in (Ingreso, Salida, Traslado):
+                for mov_obj in mov_model.objects.all():
+                    mdata = mov_obj.data
+                    if not isinstance(mdata, dict):
+                        continue
+                    changed = False
+                    items = mdata.get('items')
+                    if isinstance(items, list):
+                        for it in items:
+                            if isinstance(it, dict) and str(it.get('sku') or '').strip().upper() == old_sku:
+                                if it.get('sku') != new_sku:
+                                    it['sku'] = new_sku
+                                    changed = True
+                                if it.get('name') != new_name:
+                                    it['name'] = new_name
+                                    changed = True
+                                if new_category and it.get('category') != new_category:
+                                    it['category'] = new_category
+                                    changed = True
+
+                    # En Salida, si cambió el EAN de un producto T&M reflejado en doc.ean
+                    if mov_model is Salida and old_barcode and new_barcode and old_barcode != new_barcode:
+                        ean_str = str(mdata.get('ean') or '')
+                        if old_barcode in ean_str:
+                            parts = [p.strip() for p in ean_str.split(',')]
+                            new_parts = [new_barcode if p == old_barcode else p for p in parts]
+                            updated_ean = ", ".join(new_parts)
+                            if updated_ean != ean_str:
+                                mdata['ean'] = updated_ean
+                                changed = True
+
+                    if changed:
+                        mov_obj.data = mdata
+                        mov_obj.save()
+
+            # 2. Propagar en Reservas
+            for res_obj in Reserva.objects.all():
+                rdata = res_obj.data
+                if not isinstance(rdata, dict):
+                    continue
+                changed = False
+                if str(rdata.get('sku') or '').strip().upper() == old_sku:
+                    if rdata.get('sku') != new_sku:
+                        rdata['sku'] = new_sku
+                        changed = True
+                    if new_category != 'ME' and old_barcode and rdata.get('shipEan') == old_barcode and new_barcode != old_barcode:
+                        rdata['shipEan'] = new_barcode
+                        changed = True
+                if changed:
+                    res_obj.data = rdata
+                    res_obj.save()
+
+            # 3. Propagar en Garantías (producto principal y piezas Accesorios ME)
+            for gar_obj in Garantia.objects.all():
+                gdata = gar_obj.data
+                if not isinstance(gdata, dict):
+                    continue
+                changed = False
+                if str(gdata.get('sku') or '').strip().upper() == old_sku:
+                    if gdata.get('sku') != new_sku:
+                        gdata['sku'] = new_sku
+                        changed = True
+                    if gdata.get('type') == 'tym' and old_barcode and gdata.get('ean') == old_barcode and new_barcode != old_barcode:
+                        gdata['ean'] = new_barcode
+                        changed = True
+
+                pieces = gdata.get('pieces')
+                if isinstance(pieces, list):
+                    piece_changed = False
+                    for pc in pieces:
+                        if isinstance(pc, dict) and str(pc.get('pieceSku') or '').strip().upper() == old_sku:
+                            if pc.get('pieceSku') != new_sku:
+                                pc['pieceSku'] = new_sku
+                                piece_changed = True
+                    if piece_changed or (old_name != new_name and any(isinstance(pc, dict) and str(pc.get('pieceSku') or '').strip().upper() == new_sku for pc in pieces)):
+                        old_tag = f"[{old_sku} - {old_name}]"
+                        new_tag = f"[{new_sku} - {new_name}]"
+                        obs_txt = str(gdata.get('observaciones') or '')
+                        if old_tag in obs_txt:
+                            gdata['observaciones'] = obs_txt.replace(old_tag, new_tag)
+                        changed = True
+
+                if changed:
+                    gar_obj.data = gdata
+                    gar_obj.save()
+
+            # 4. Propagar en SYSTEM_METADATA (pedidosAccesorios, rotulos, simulations)
+            meta_obj = AppUser.objects.filter(id='SYSTEM_METADATA').first()
+            if meta_obj and isinstance(meta_obj.data, dict):
+                meta = dict(meta_obj.data)
+                meta_changed = False
+
+                for ped in (meta.get('pedidosAccesorios') or []):
+                    if isinstance(ped, dict) and isinstance(ped.get('items'), list):
+                        for pit in ped['items']:
+                            if not isinstance(pit, dict):
+                                continue
+                            if str(pit.get('accesorioSku') or '').strip().upper() == old_sku and pit.get('accesorioSku') != new_sku:
+                                pit['accesorioSku'] = new_sku
+                                meta_changed = True
+                            if str(pit.get('garantiasSku') or '').strip().upper() == old_sku:
+                                if pit.get('garantiasSku') != new_sku:
+                                    pit['garantiasSku'] = new_sku
+                                    meta_changed = True
+                                if old_barcode and pit.get('garantiasEan') == old_barcode and new_barcode != old_barcode:
+                                    pit['garantiasEan'] = new_barcode
+                                    meta_changed = True
+
+                for rot in (meta.get('rotulos') or []):
+                    if isinstance(rot, dict) and str(rot.get('sku') or '').strip().upper() == old_sku:
+                        if rot.get('sku') != new_sku or rot.get('prodName') != new_name:
+                            rot['sku'] = new_sku
+                            rot['prodName'] = new_name
+                            meta_changed = True
+
+                for sim in (meta.get('simulations') or []):
+                    if isinstance(sim, dict) and isinstance(sim.get('items'), list):
+                        for sit in sim['items']:
+                            if isinstance(sit, dict) and str(sit.get('sku') or '').strip().upper() == old_sku:
+                                if sit.get('sku') != new_sku or sit.get('name') != new_name:
+                                    sit['sku'] = new_sku
+                                    sit['name'] = new_name
+                                    meta_changed = True
+
+                if meta_changed:
+                    meta_obj.data = meta
+                    meta_obj.save()
+
+        return JsonResponse({'success': True, 'product': merged_prod})
+    except ValueError as ve:
+        return JsonResponse({'error': str(ve)}, status=400)
+    except Exception as e:
+        return JsonResponse({'error': str(e)}, status=500)
+
+
 @csrf_exempt
 @require_http_methods(["GET", "POST", "PUT", "DELETE"])
 @require_auth
@@ -350,6 +565,17 @@ def api_resource(request, resource_name, resource_id=None):
 
             if not obj_id or obj_id == 'None':
                 return JsonResponse({'error': 'Missing ID'}, status=400)
+
+            original_resource_id = str(resource_id) if resource_id else obj_id
+
+            if resource_name == 'products' and isinstance(data, dict):
+                dup_err = _validate_product_uniqueness(
+                    obj_id,
+                    str(data.get('barcode') or ''),
+                    exclude_sku=original_resource_id,
+                )
+                if dup_err:
+                    return JsonResponse({'error': dup_err}, status=400)
 
             if resource_id and str(resource_id) != obj_id:
                 model_class.objects.filter(id=resource_id).delete()

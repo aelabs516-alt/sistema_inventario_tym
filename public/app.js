@@ -797,14 +797,227 @@ function initModules() {
   pLength.addEventListener("input", refreshFormCbm);
   document.getElementById("prod-box-qty").addEventListener("input", refreshFormCbm);
 
-  // Formulario Crear Producto
-  document.getElementById("form-create-product").addEventListener("submit", (e) => {
+  function resetProductFormState() {
+    editingProductSku = null;
+    productPhotoBase64 = "";
+    const formEl = document.getElementById("form-create-product");
+    if (formEl) formEl.reset();
+    photoPreview.innerHTML = `<span class="no-photo-text">Sin Foto</span>`;
+    photoInput.value = "";
+    deletePhotoBtn.classList.add("hidden");
+    pCbmDisp.value = "0.000000 m³";
+    const titleEl = document.getElementById("prod-form-title");
+    if (titleEl) titleEl.textContent = "Nuevo Producto";
+    const saveBtn = document.getElementById("btn-save-product");
+    if (saveBtn) saveBtn.innerHTML = `<i data-lucide="save"></i> Guardar Producto`;
+    const cancelBtn = document.getElementById("btn-cancel-edit-product");
+    if (cancelBtn) cancelBtn.classList.add("hidden");
+    refreshIconsIn(formEl);
+  }
+
+  const btnCancelEditProd = document.getElementById("btn-cancel-edit-product");
+  if (btnCancelEditProd) {
+    btnCancelEditProd.addEventListener("click", () => {
+      resetProductFormState();
+      showToast("Edición de producto cancelada", "info");
+    });
+  }
+
+  function validateProductUniquenessClient(newSku, newBarcode, excludeSku = null) {
+    const normNewSku = String(newSku || "").trim().toUpperCase();
+    const normBarcode = String(newBarcode || "").trim();
+    const normExclude = excludeSku ? String(excludeSku).trim().toUpperCase() : null;
+
+    for (let i = 0; i < State.products.length; i++) {
+      const p = State.products[i];
+      if (!p) continue;
+      const pSkuUpper = String(p.sku || "").trim().toUpperCase();
+      if (normExclude && pSkuUpper === normExclude) continue;
+
+      if (pSkuUpper === normNewSku) {
+        return `El SKU "${normNewSku}" ya pertenece a otro producto registrado (${p.name}).`;
+      }
+      const pBarcode = String(p.barcode || "").trim();
+      if (normBarcode && pBarcode && pBarcode === normBarcode) {
+        return `El código EAN "${normBarcode}" ya está asignado al producto "${p.name}" (${p.sku}).`;
+      }
+    }
+    return "";
+  }
+
+  function propagateProductUpdateInMemory(prevProd, updatedProd) {
+    const oldSkuUpper = String(prevProd.sku || "").trim().toUpperCase();
+    const oldName = String(prevProd.name || "").trim();
+    const oldBarcode = String(prevProd.barcode || "").trim();
+    const newSku = updatedProd.sku;
+    const newName = updatedProd.name;
+    const newCategory = updatedProd.category;
+    const newBarcode = String(updatedProd.barcode || "").trim();
+
+    // 1. Ingresos, Salidas y Traslados
+    [State.ingresos, State.salidas, State.traslados].forEach((docList, listIdx) => {
+      (docList || []).forEach(doc => {
+        if (!doc) return;
+        if (Array.isArray(doc.items)) {
+          doc.items.forEach(it => {
+            if (it && String(it.sku || "").trim().toUpperCase() === oldSkuUpper) {
+              it.sku = newSku;
+              it.name = newName;
+              if (newCategory) it.category = newCategory;
+            }
+          });
+        }
+        // Salidas T&M que guardan EAN en doc.ean
+        if (listIdx === 1 && oldBarcode && newBarcode && oldBarcode !== newBarcode && doc.ean && String(doc.ean).includes(oldBarcode)) {
+          doc.ean = String(doc.ean)
+            .split(",")
+            .map(part => part.trim() === oldBarcode ? newBarcode : part.trim())
+            .join(", ");
+        }
+      });
+    });
+
+    // 2. Reservas
+    (State.reservas || []).forEach(res => {
+      if (res && String(res.sku || "").trim().toUpperCase() === oldSkuUpper) {
+        res.sku = newSku;
+        if (newCategory !== "ME" && oldBarcode && res.shipEan === oldBarcode && newBarcode !== oldBarcode) {
+          res.shipEan = newBarcode;
+        }
+      }
+    });
+
+    // 3. Garantías (producto principal y piezas Accesorios ME)
+    (State.garantias || []).forEach(gar => {
+      if (!gar) return;
+      if (String(gar.sku || "").trim().toUpperCase() === oldSkuUpper) {
+        gar.sku = newSku;
+        if (gar.type === "tym" && oldBarcode && gar.ean === oldBarcode && newBarcode !== oldBarcode) {
+          gar.ean = newBarcode;
+        }
+      }
+      if (Array.isArray(gar.pieces)) {
+        let hasPiece = false;
+        gar.pieces.forEach(pc => {
+          if (pc && String(pc.pieceSku || "").trim().toUpperCase() === oldSkuUpper) {
+            pc.pieceSku = newSku;
+            hasPiece = true;
+          }
+        });
+        if (hasPiece && gar.observaciones) {
+          const oldTag = `[${prevProd.sku} - ${oldName}]`;
+          const newTag = `[${newSku} - ${newName}]`;
+          gar.observaciones = String(gar.observaciones).split(oldTag).join(newTag);
+        }
+      }
+    });
+
+    // 4. Pedidos Accesorios, Rótulos y Simulaciones guardadas
+    (State.pedidosAccesorios || []).forEach(ped => {
+      if (ped && Array.isArray(ped.items)) {
+        ped.items.forEach(pit => {
+          if (!pit) return;
+          if (String(pit.accesorioSku || "").trim().toUpperCase() === oldSkuUpper) {
+            pit.accesorioSku = newSku;
+          }
+          if (String(pit.garantiasSku || "").trim().toUpperCase() === oldSkuUpper) {
+            pit.garantiasSku = newSku;
+            if (oldBarcode && pit.garantiasEan === oldBarcode && newBarcode !== oldBarcode) {
+              pit.garantiasEan = newBarcode;
+            }
+          }
+        });
+      }
+    });
+
+    (State.rotulos || []).forEach(rot => {
+      if (rot && String(rot.sku || "").trim().toUpperCase() === oldSkuUpper) {
+        rot.sku = newSku;
+        rot.prodName = newName;
+      }
+    });
+
+    (State.simulations || []).forEach(sim => {
+      if (sim && Array.isArray(sim.items)) {
+        sim.items.forEach(sit => {
+          if (sit && String(sit.sku || "").trim().toUpperCase() === oldSkuUpper) {
+            sit.sku = newSku;
+            sit.name = newName;
+          }
+        });
+      }
+    });
+
+    // 5. Carritos temporales en curso (Ingreso, Salida, Traslado, Simulador)
+    [currentEntryItems, currentExitItems, currentTransferItems].forEach(cart => {
+      if (Array.isArray(cart)) {
+        cart.forEach(it => {
+          if (it && String(it.sku || "").trim().toUpperCase() === oldSkuUpper) {
+            it.sku = newSku;
+            it.name = newName;
+            if (newCategory) it.category = newCategory;
+          }
+        });
+      }
+    });
+
+    if (typeof currentSimItems !== "undefined" && Array.isArray(currentSimItems)) {
+      const cbmUnit = calculateProductCBM(updatedProd.height, updatedProd.width, updatedProd.length, updatedProd.boxQty);
+      const bQty = parseInt(updatedProd.boxQty, 10) || 1;
+      const uWeight = parseFloat(updatedProd.weight) || 0;
+      currentSimItems.forEach(sit => {
+        if (sit && String(sit.sku || "").trim().toUpperCase() === oldSkuUpper) {
+          sit.sku = newSku;
+          sit.name = newName;
+          sit.boxQty = bQty;
+          sit.cbmPerBox = cbmUnit * bQty;
+          sit.unitWeightKg = uWeight;
+          sit.boxesReq = Math.ceil((sit.qtyRequested || 0) / bQty);
+          sit.totalCbm = sit.boxesReq * sit.cbmPerBox;
+        }
+      });
+    }
+
+    // 6. Sincronizar previousStateSnapshot para mantener coherencia con el backend atómico
+    if (previousStateSnapshot) {
+      ['products', 'ingresos', 'salidas', 'traslados', 'reservas', 'garantias'].forEach(k => {
+        previousStateSnapshot[k] = JSON.parse(JSON.stringify(State[k] || []));
+      });
+    }
+
+    invalidateInventoryCache();
+
+    // 7. Refrescar selectores de formularios si existen (sin alterar documentos históricos de Facturación)
+    if (typeof populateRotuloDynamicOptions === "function") populateRotuloDynamicOptions();
+    if (typeof updateDashboardProductFilterOptions === "function") updateDashboardProductFilterOptions();
+    if (typeof updateStockGlobalProductOptions === "function") updateStockGlobalProductOptions();
+    if (!editingFacturaId && !isViewingFacturaReadOnly && typeof renderFacturacionItems === "function") {
+      facturacionItems.forEach(fi => {
+        if ((!fi.rowType || fi.rowType === "catalog") && fi.desc && fi.desc.trim().toUpperCase() === oldName.toUpperCase()) {
+          fi.desc = newName;
+        }
+      });
+      renderFacturacionItems();
+      updatePrintTemplate();
+    }
+  }
+
+  // Formulario Crear / Actualizar Producto
+  document.getElementById("form-create-product").addEventListener("submit", async (e) => {
     e.preventDefault();
     if (isSubmittingProduct) return;
     
     const sku = document.getElementById("prod-sku").value.trim().toUpperCase();
-    if (!sku) {
-      showCustomAlert("El SKU es obligatorio.");
+    const barcode = document.getElementById("prod-barcode").value.trim();
+    const name = document.getElementById("prod-name").value.trim();
+    if (!sku || !name) {
+      showCustomAlert("El SKU y el Nombre del producto son obligatorios.");
+      return;
+    }
+
+    const uniquenessErr = validateProductUniquenessClient(sku, barcode, editingProductSku);
+    if (uniquenessErr) {
+      showCustomAlert(uniquenessErr, "warning");
       return;
     }
     
@@ -812,8 +1025,6 @@ function initModules() {
     const submitBtn = e.target.querySelector('button[type="submit"]');
     if (submitBtn) submitBtn.disabled = true;
 
-    const barcode = document.getElementById("prod-barcode").value.trim();
-    const name = document.getElementById("prod-name").value.trim();
     const category = document.getElementById("prod-category").value;
     const height = parseFloat(pHeight.value) || 0;
     const width = parseFloat(pWidth.value) || 0;
@@ -821,50 +1032,70 @@ function initModules() {
     const boxQty = parseInt(document.getElementById("prod-box-qty").value) || 1;
     const weight = parseFloat(document.getElementById("prod-weight").value) || 0;
 
-    // Verificar edición vs creación
-    if (editingProductSku) {
-      if (sku !== editingProductSku && State.products.some(p => p.sku === sku)) {
-        showCustomAlert("El nuevo SKU ingresado ya pertenece a otro producto. No se permiten duplicados.");
-        isSubmittingProduct = false;
-        if (submitBtn) submitBtn.disabled = false;
-        return;
-      }
-      const existIndex = State.products.findIndex(p => p.sku === editingProductSku);
-      if (existIndex > -1) {
-        const prevProd = State.products[existIndex] || {};
-        State.products[existIndex] = { ...prevProd, sku, barcode, name, category, height, width, length, boxQty, weight, photo: productPhotoBase64 };
-      }
-      editingProductSku = null; // Limpiar estado de edición
-    } else {
-      if (State.products.some(p => p.sku === sku)) {
-        showCustomAlert("El SKU ya existe. No se puede crear un producto duplicado.");
-        isSubmittingProduct = false;
-        if (submitBtn) submitBtn.disabled = false;
-        return;
-      }
-      State.products.push({ sku, barcode, name, category, height, width, length, boxQty, weight, photo: productPhotoBase64 });
-    }
+    try {
+      if (editingProductSku) {
+        const existIndex = State.products.findIndex(p => String(p.sku || "").trim().toUpperCase() === editingProductSku.trim().toUpperCase());
+        const prevProd = existIndex > -1 ? { ...State.products[existIndex] } : { sku: editingProductSku };
+        const updatedProductPayload = {
+          ...prevProd,
+          sku,
+          barcode,
+          name,
+          category,
+          height,
+          width,
+          length,
+          boxQty,
+          weight,
+          photo: productPhotoBase64
+        };
 
-    State.save();
-    updateSummaryWidget();
-    renderProductsList();
-    
-    // Resetear formulario
-    e.target.reset();
-    productPhotoBase64 = "";
-    photoPreview.innerHTML = `<span class="no-photo-text">Sin Foto</span>`;
-    deletePhotoBtn.classList.add("hidden");
-    pCbmDisp.value = "0.000000 m³";
-    
-    // Alerta bloqueante
-    showCustomAlert("Producto guardado correctamente.");
-    
-    // Anti-rebote: Liberar el botón y la bandera 500ms después
-    // de que el usuario cierre la alerta, para descartar clics encolados.
-    setTimeout(() => {
-      if (submitBtn) submitBtn.disabled = false;
-      isSubmittingProduct = false;
-    }, 500);
+        const resp = await fetch('/api/products/update-consistent', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            old_sku: editingProductSku,
+            product: updatedProductPayload
+          })
+        });
+
+        const respData = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          showCustomAlert(respData.error || "No fue posible actualizar el producto en la base de datos.", "error");
+          return;
+        }
+
+        const savedProd = respData.product || updatedProductPayload;
+        if (existIndex > -1) {
+          State.products[existIndex] = savedProd;
+        } else {
+          State.products.push(savedProd);
+        }
+
+        propagateProductUpdateInMemory(prevProd, savedProd);
+        updateSummaryWidget();
+        renderProductsList(document.getElementById("search-products-list")?.value.trim() || "");
+        resetProductFormState();
+        showCustomAlert("✅ Producto actualizado y sincronizado en el sistema correctamente.", "success");
+      } else {
+        const newProd = { sku, barcode, name, category, height, width, length, boxQty, weight, photo: productPhotoBase64 };
+        State.products.push(newProd);
+        invalidateInventoryCache();
+        State.save(['products']);
+        updateSummaryWidget();
+        renderProductsList(document.getElementById("search-products-list")?.value.trim() || "");
+        resetProductFormState();
+        showCustomAlert("✅ Producto guardado correctamente.", "success");
+      }
+    } catch (err) {
+      console.error("Error al guardar producto:", err);
+      showCustomAlert("Ocurrió un error de conexión al guardar el producto.", "error");
+    } finally {
+      setTimeout(() => {
+        if (submitBtn) submitBtn.disabled = false;
+        isSubmittingProduct = false;
+      }, 300);
+    }
   });
 
   // Buscar en lista de productos
@@ -1326,15 +1557,18 @@ function renderProductsList(searchQuery = "") {
   const q = searchQuery.toLowerCase();
   const filtered = State.products
     .filter(p =>
-      p.name.toLowerCase().includes(q)
+      String(p.name || "").toLowerCase().includes(q) ||
+      String(p.sku || "").toLowerCase().includes(q) ||
+      String(p.barcode || "").toLowerCase().includes(q)
     )
     .sort((a, b) => a.name.localeCompare(b.name, 'es', { sensitivity: 'base' }));
 
+  const frag = document.createDocumentFragment();
   filtered.forEach(p => {
     const tr = document.createElement("tr");
     const cbm = calculateProductCBM(p.height, p.width, p.length, p.boxQty);
     const weightVal = parseFloat(p.weight) || 0;
-    const photoImg = p.photo ? `<img src="${p.photo}" class="table-img-thumb" style="width: 40px; height: 40px; object-fit: cover; border-radius: 4px;">` : `<span class="text-muted font-sm">Sin Foto</span>`;
+    const photoImg = p.photo ? `<img src="${p.photo}" loading="lazy" decoding="async" class="table-img-thumb" style="width: 40px; height: 40px; object-fit: cover; border-radius: 4px;">` : `<span class="text-muted font-sm">Sin Foto</span>`;
 
     tr.innerHTML = `
       <td>${photoImg}</td>
@@ -1351,12 +1585,13 @@ function renderProductsList(searchQuery = "") {
         <span class="text-muted font-sm">${p.boxQty} uds/caja | ${weightVal.toFixed(2)} Kg</span>
       </td>
       <td>
-        <button class="btn btn-secondary btn-sm btn-edit-p" data-sku="${p.sku}"><i data-lucide="edit-2"></i></button>
-        <button class="btn btn-danger btn-sm btn-del-p" data-sku="${p.sku}"><i data-lucide="trash"></i></button>
+        <button class="btn btn-secondary btn-sm btn-edit-p" data-sku="${p.sku}" title="Editar Producto"><i data-lucide="edit-2"></i></button>
+        <button class="btn btn-danger btn-sm btn-del-p" data-sku="${p.sku}" title="Eliminar Producto"><i data-lucide="trash"></i></button>
       </td>
     `;
-    tbody.appendChild(tr);
+    frag.appendChild(tr);
   });
+  tbody.appendChild(frag);
 
   // Listeners de edición/eliminación
   document.querySelectorAll(".btn-edit-p").forEach(btn => {
@@ -1383,8 +1618,20 @@ function renderProductsList(searchQuery = "") {
           document.getElementById("prod-photo-preview").innerHTML = `<span class="no-photo-text">Sin Foto</span>`;
           document.getElementById("btn-delete-photo").classList.add("hidden");
         }
-        refreshFormCbm();
-        document.querySelector(".tab-btn[data-tab='tab-productos']").click();
+        const titleEl = document.getElementById("prod-form-title");
+        if (titleEl) titleEl.textContent = `Editar Producto: ${p.sku}`;
+        const saveBtn = document.getElementById("btn-save-product");
+        if (saveBtn) saveBtn.innerHTML = `<i data-lucide="save"></i> Actualizar Producto`;
+        const cancelBtn = document.getElementById("btn-cancel-edit-product");
+        if (cancelBtn) cancelBtn.classList.remove("hidden");
+        const prodCbmEl = document.getElementById("prod-cbm-display");
+        if (prodCbmEl) {
+          const cbmVal = calculateProductCBM(parseFloat(p.height) || 0, parseFloat(p.width) || 0, parseFloat(p.length) || 0, parseInt(p.boxQty, 10) || 1);
+          prodCbmEl.value = `${cbmVal.toFixed(6)} m³`;
+        }
+        document.querySelector(".tab-btn[data-tab='tab-productos']")?.click();
+        document.getElementById("form-create-product")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        refreshIconsIn(document.getElementById("form-create-product"));
       }
     };
   });
@@ -1394,13 +1641,18 @@ function renderProductsList(searchQuery = "") {
       const sku = this.getAttribute("data-sku");
       if (await showCustomConfirm(`¿Está seguro de eliminar el producto con SKU: ${sku}?`)) {
         State.products = State.products.filter(p => p.sku !== sku);
-        State.save();
+        if (editingProductSku === sku) {
+          editingProductSku = null;
+          document.getElementById("btn-cancel-edit-product")?.click();
+        }
+        invalidateInventoryCache();
+        State.save(['products']);
         updateSummaryWidget();
-        renderProductsList();
+        renderProductsList(document.getElementById("search-products-list")?.value.trim() || "");
       }
     };
   });
-  lucide.createIcons();
+  refreshIconsIn(tbody);
 }
 
 // RENDER: Bodegas Registradas
@@ -8367,6 +8619,36 @@ const GARANTIA_NOTA_TEXT = `*1 AÑO DE GARANTÍA POR DEFECTOS DE FÁBRICA
 
 *** Todo costo de transporte, fletes y envíos derivados de la prestación de servicios de garantía o mantenimiento preventivo/correctivo correrá por cuenta exclusiva del cliente. La empresa no asumirá costos de logística ni traslados bajo ninguna circunstancia.`;
 
+function escapeHtmlAttrValue(val) {
+  return String(val || "")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function inferFacturaItemRowType(item) {
+  if (!item) return "catalog";
+  if (item.rowType === "shipping" || item.rowType === "custom" || item.rowType === "catalog") {
+    return item.rowType;
+  }
+  if (item.isCustom === true) return "custom";
+  const dUpper = String(item.desc || "").trim().toUpperCase();
+  if (dUpper === "ENVÍO" || dUpper === "ENVIO") return "shipping";
+  return "catalog";
+}
+
+function syncFacturacionSpecialSwitches() {
+  const toggleEnvio = document.getElementById("facturacion-toggle-envio");
+  const toggleCustom = document.getElementById("facturacion-toggle-custom-prod");
+  if (toggleEnvio) {
+    toggleEnvio.checked = facturacionItems.some(it => inferFacturaItemRowType(it) === "shipping");
+  }
+  if (toggleCustom) {
+    toggleCustom.checked = facturacionItems.some(it => inferFacturaItemRowType(it) === "custom");
+  }
+}
+
 function setFacturacionFormReadOnly(readOnly) {
   isViewingFacturaReadOnly = Boolean(readOnly);
   const fieldIds = [
@@ -8380,7 +8662,9 @@ function setFacturacionFormReadOnly(readOnly) {
     "facturacion-observaciones",
     "facturacion-toggle-garantia",
     "facturacion-toggle-fe",
-    "facturacion-toggle-retencion"
+    "facturacion-toggle-retencion",
+    "facturacion-toggle-envio",
+    "facturacion-toggle-custom-prod"
   ];
   fieldIds.forEach(id => {
     const el = document.getElementById(id);
@@ -8391,6 +8675,11 @@ function setFacturacionFormReadOnly(readOnly) {
   const deptoSelect = document.getElementById("facturacion-departamento");
   if (ciudadSelect) {
     ciudadSelect.disabled = isViewingFacturaReadOnly || !(deptoSelect && deptoSelect.value);
+  }
+
+  const actionsWrap = document.getElementById("facturacion-items-actions");
+  if (actionsWrap) {
+    actionsWrap.style.display = isViewingFacturaReadOnly ? "none" : "flex";
   }
 
   const btnAddRow = document.getElementById("btn-add-factura-row");
@@ -8404,6 +8693,7 @@ function resetFacturacionForm() {
   editingFacturaId = null;
   setFacturacionFormReadOnly(false);
   facturacionItems = [{
+    rowType: "catalog",
     qty: 1,
     desc: "",
     unitPrice: 0,
@@ -8435,10 +8725,11 @@ function resetFacturacionForm() {
     btnExportar.innerHTML = `<i data-lucide="download"></i> Generar y Exportar PDF`;
   }
 
+  syncFacturacionSpecialSwitches();
   updateFacturacionHeader();
   renderFacturacionItems();
   updatePrintTemplate();
-  if (window.lucide) lucide.createIcons();
+  refreshIconsIn(document.getElementById("module-facturacion"));
 }
 
 function formatFacturacionNumInput(input) {
@@ -8612,10 +8903,160 @@ function initFacturacionModule() {
       }
       updatePrintTemplate();
     });
+
+    // --- SWITCH: AGREGAR ENVÍO ---
+    const toggleEnvio = document.getElementById("facturacion-toggle-envio");
+    if (toggleEnvio) {
+      toggleEnvio.addEventListener("change", function() {
+        if (isViewingFacturaReadOnly) {
+          syncFacturacionSpecialSwitches();
+          return;
+        }
+        if (this.checked) {
+          if (!facturacionItems.some(it => inferFacturaItemRowType(it) === "shipping")) {
+            facturacionItems.push({
+              rowType: "shipping",
+              qty: 1,
+              desc: "Envío",
+              unitPrice: 0,
+              discount: 0
+            });
+            renderFacturacionItems();
+            updatePrintTemplate();
+            setTimeout(() => {
+              const shipIdx = facturacionItems.findIndex(it => inferFacturaItemRowType(it) === "shipping");
+              if (shipIdx > -1) {
+                document.querySelector(`#table-facturacion-items .item-price[data-index="${shipIdx}"]`)?.focus();
+              }
+            }, 30);
+          }
+        } else {
+          facturacionItems = facturacionItems.filter(it => inferFacturaItemRowType(it) !== "shipping");
+          if (facturacionItems.length === 0) {
+            facturacionItems.push({ rowType: "catalog", qty: 1, desc: "", unitPrice: 0, discount: 0 });
+          }
+          renderFacturacionItems();
+          updatePrintTemplate();
+        }
+      });
+    }
+
+    // --- SWITCH Y MODAL: AGREGAR PRODUCTO NO CREADO ---
+    const toggleCustomProd = document.getElementById("facturacion-toggle-custom-prod");
+    const modalCustomProd = document.getElementById("modal-custom-prod-prompt");
+    const inputCustomQty = document.getElementById("input-custom-prod-qty");
+
+    const openCustomProdModal = () => {
+      if (!modalCustomProd || isViewingFacturaReadOnly) return;
+      inputCustomQty.value = "1";
+      modalCustomProd.classList.remove("hidden");
+      refreshIconsIn(modalCustomProd);
+      setTimeout(() => {
+        inputCustomQty.focus();
+        inputCustomQty.select();
+      }, 40);
+    };
+
+    const closeCustomProdModal = () => {
+      if (modalCustomProd) modalCustomProd.classList.add("hidden");
+      syncFacturacionSpecialSwitches();
+    };
+
+    const confirmCustomProdModal = () => {
+      const count = parseInt(inputCustomQty?.value, 10) || 0;
+      if (count < 1 || count > 100) {
+        showCustomAlert("Ingrese una cantidad válida de productos a agregar (entre 1 y 100).", "warning");
+        return;
+      }
+
+      // Si solo existe la fila inicial vacía de catálogo sin tocar, reemplazarla limpiamente
+      if (
+        facturacionItems.length === 1 &&
+        inferFacturaItemRowType(facturacionItems[0]) === "catalog" &&
+        !facturacionItems[0].desc &&
+        !facturacionItems[0].unitPrice &&
+        !facturacionItems[0].discount
+      ) {
+        facturacionItems = [];
+      }
+
+      const firstNewIdx = facturacionItems.length;
+      for (let k = 0; k < count; k++) {
+        facturacionItems.push({
+          rowType: "custom",
+          qty: 1,
+          desc: "",
+          unitPrice: 0,
+          discount: 0
+        });
+      }
+
+      if (modalCustomProd) modalCustomProd.classList.add("hidden");
+      syncFacturacionSpecialSwitches();
+      renderFacturacionItems();
+      updatePrintTemplate();
+
+      setTimeout(() => {
+        document.querySelector(`#table-facturacion-items .item-desc-custom[data-index="${firstNewIdx}"]`)?.focus();
+      }, 40);
+    };
+
+    document.getElementById("btn-confirm-custom-prod-prompt")?.addEventListener("click", confirmCustomProdModal);
+    document.getElementById("btn-cancel-custom-prod-prompt")?.addEventListener("click", closeCustomProdModal);
+    document.getElementById("btn-close-custom-prod-prompt")?.addEventListener("click", closeCustomProdModal);
+    inputCustomQty?.addEventListener("keydown", (evt) => {
+      if (evt.key === "Enter") {
+        evt.preventDefault();
+        confirmCustomProdModal();
+      } else if (evt.key === "Escape") {
+        evt.preventDefault();
+        closeCustomProdModal();
+      }
+    });
+
+    if (toggleCustomProd) {
+      toggleCustomProd.addEventListener("change", async function() {
+        if (isViewingFacturaReadOnly) {
+          syncFacturacionSpecialSwitches();
+          return;
+        }
+        if (this.checked) {
+          openCustomProdModal();
+        } else {
+          const customRows = facturacionItems.filter(it => inferFacturaItemRowType(it) === "custom");
+          const hasTypedData = customRows.some(it => (it.desc && it.desc.trim() !== "") || it.unitPrice > 0);
+          if (hasTypedData) {
+            const ok = await showCustomConfirm("¿Desea retirar todas las filas de 'Producto no creado' del documento actual?");
+            if (!ok) {
+              syncFacturacionSpecialSwitches();
+              return;
+            }
+          }
+          facturacionItems = facturacionItems.filter(it => inferFacturaItemRowType(it) !== "custom");
+          if (facturacionItems.length === 0) {
+            facturacionItems.push({ rowType: "catalog", qty: 1, desc: "", unitPrice: 0, discount: 0 });
+          }
+          syncFacturacionSpecialSwitches();
+          renderFacturacionItems();
+          updatePrintTemplate();
+        }
+      });
+
+      // Permitir clic en la etiqueta "Agregar Producto no creado" para añadir más filas libres cuando ya está activo
+      const customLabelSpan = toggleCustomProd.closest("div")?.querySelector("span");
+      if (customLabelSpan) {
+        customLabelSpan.style.cursor = "pointer";
+        customLabelSpan.title = "Clic para agregar filas de producto no creado";
+        customLabelSpan.addEventListener("click", () => {
+          if (!isViewingFacturaReadOnly) openCustomProdModal();
+        });
+      }
+    }
   }
   
   if (facturacionItems.length === 0) {
     facturacionItems.push({
+      rowType: "catalog",
       qty: 1,
       desc: "",
       unitPrice: 0,
@@ -8754,14 +9195,19 @@ window.loadFacturaIntoForm = function(id) {
   obsInput.dispatchEvent(new Event("input"));
   
   if (f.items && f.items.length > 0) {
-    facturacionItems = f.items.map(i => ({
-      qty: i.qty || 1,
-      desc: i.desc || "",
-      unitPrice: i.unitPrice || 0,
-      discount: i.discount || 0
-    }));
+    facturacionItems = f.items.map(i => {
+      const rType = inferFacturaItemRowType(i);
+      return {
+        rowType: rType,
+        qty: i.qty || 1,
+        desc: rType === "shipping" ? "Envío" : (i.desc || ""),
+        unitPrice: i.unitPrice || 0,
+        discount: i.discount || 0
+      };
+    });
   } else {
     facturacionItems = [{
+      rowType: "catalog",
       qty: 1,
       desc: "",
       unitPrice: 0,
@@ -8801,10 +9247,11 @@ window.loadFacturaIntoForm = function(id) {
     showToast(`Visualizando ${f.docType} ${f.id} (Solo lectura)`, "info");
   }
 
+  syncFacturacionSpecialSwitches();
   updateFacturacionHeader();
   renderFacturacionItems();
   updatePrintTemplate();
-  if (window.lucide) lucide.createIcons();
+  refreshIconsIn(document.getElementById("module-facturacion"));
 };
 
 
@@ -8889,6 +9336,7 @@ function updateFacturacionHeader() {
 document.getElementById("btn-add-factura-row").addEventListener("click", () => {
   if (isViewingFacturaReadOnly) return;
   facturacionItems.push({
+    rowType: "catalog",
     qty: 1,
     desc: "",
     unitPrice: 0,
@@ -8917,29 +9365,46 @@ function renderFacturacionItems() {
   const disabledAttr = isViewingFacturaReadOnly ? "disabled" : "";
 
   facturacionItems.forEach((item, index) => {
+    const rType = inferFacturaItemRowType(item);
+    item.rowType = rType;
     const itemTotal = item.qty * (item.unitPrice - item.discount);
     subtotal += (item.qty * item.unitPrice);
     totalDcto += (item.qty * item.discount);
 
-    const tr = document.createElement("tr");
-    tr.innerHTML = `
-      <td><input type="number" class="form-control item-qty" value="${item.qty}" min="1" data-index="${index}" ${disabledAttr}></td>
-      <td>
+    let descControlHtml = "";
+    if (rType === "shipping") {
+      descControlHtml = `
+        <input type="text" class="form-control item-desc-shipping" value="${escapeHtmlAttrValue(item.desc || 'Envío')}"
+          readonly data-index="${index}" style="font-weight: 600; color: #0f766e; background: rgba(15, 118, 110, 0.06);">
+      `;
+    } else if (rType === "custom") {
+      descControlHtml = `
+        <input type="text" class="form-control item-desc-custom" value="${escapeHtmlAttrValue(item.desc || '')}"
+          placeholder="Descripción del producto no creado..." data-index="${index}" autocomplete="off" ${disabledAttr}>
+      `;
+    } else {
+      descControlHtml = `
         <select class="form-control item-desc" data-index="${index}" ${disabledAttr}>
           <option value="">Seleccione producto...</option>
           ${productOptions}
         </select>
-      </td>
+      `;
+    }
+
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td><input type="number" class="form-control item-qty" value="${item.qty}" min="1" data-index="${index}" ${disabledAttr}></td>
+      <td>${descControlHtml}</td>
       <td>
         <div class="input-icon-wrapper">
           <i data-lucide="dollar-sign" style="width: 14px; height: 14px;"></i>
-          <input type="text" class="form-control item-price" value="${item.unitPrice ? item.unitPrice.toLocaleString('es-CO') : ''}" placeholder="0" data-index="${index}" style="padding-left: 30px;" ${disabledAttr}>
+          <input type="text" class="form-control item-price" inputmode="numeric" autocomplete="off" value="${item.unitPrice ? item.unitPrice.toLocaleString('es-CO') : ''}" placeholder="0" data-index="${index}" style="padding-left: 30px;" ${disabledAttr}>
         </div>
       </td>
       <td>
         <div class="input-icon-wrapper">
           <i data-lucide="dollar-sign" style="width: 14px; height: 14px;"></i>
-          <input type="text" class="form-control item-dcto" value="${item.discount ? item.discount.toLocaleString('es-CO') : ''}" placeholder="0" data-index="${index}" style="padding-left: 30px;" ${disabledAttr}>
+          <input type="text" class="form-control item-dcto" inputmode="numeric" autocomplete="off" value="${item.discount ? item.discount.toLocaleString('es-CO') : ''}" placeholder="0" data-index="${index}" style="padding-left: 30px;" ${disabledAttr}>
         </div>
       </td>
       <td style="vertical-align: middle; font-weight: bold; text-align: right;">$ ${itemTotal.toLocaleString("es-CO")}</td>
@@ -8949,60 +9414,85 @@ function renderFacturacionItems() {
     `;
     tbody.appendChild(tr);
 
-    if (item.desc) {
+    if (rType === "catalog" && item.desc) {
       const sel = tr.querySelector(".item-desc");
       if (sel) {
-        if (!sel.querySelector(`option[value="${item.desc}"]`)) {
+        const matchOpt = Array.from(sel.options).find(o => o.value.toUpperCase() === String(item.desc).trim().toUpperCase());
+        if (matchOpt) {
+          sel.value = matchOpt.value;
+        } else {
           const opt = document.createElement("option");
           opt.value = item.desc;
           opt.textContent = item.desc;
           sel.appendChild(opt);
+          sel.value = item.desc;
         }
-        sel.value = item.desc;
       }
     }
   });
 
-  lucide.createIcons();
+  refreshIconsIn(tbody);
 
-  document.querySelectorAll(".item-qty").forEach(input => {
+  tbody.querySelectorAll(".item-qty").forEach(input => {
     input.addEventListener("input", function() {
-      facturacionItems[this.getAttribute("data-index")].qty = parseInt(this.value) || 1;
+      const idx = parseInt(this.getAttribute("data-index"), 10);
+      facturacionItems[idx].qty = Math.max(1, parseInt(this.value, 10) || 1);
       updateFacturacionTotals();
       updatePrintTemplate();
     });
   });
-  document.querySelectorAll(".item-desc").forEach(select => {
+  tbody.querySelectorAll(".item-desc").forEach(select => {
     select.addEventListener("change", function() {
-      facturacionItems[this.getAttribute("data-index")].desc = this.value;
+      const idx = parseInt(this.getAttribute("data-index"), 10);
+      if (blockDirectMeInvoice && isMeOrAccesoriosProductDesc(this.value)) {
+        showCustomAlert("No se puede realizar una Factura de Venta de productos ME o Accesorios ME en Facturación sin registrar la venta primero.", "warning");
+        this.value = "";
+        facturacionItems[idx].desc = "";
+      } else {
+        facturacionItems[idx].desc = this.value;
+      }
       updatePrintTemplate();
     });
   });
-  document.querySelectorAll(".item-price").forEach(input => {
+  tbody.querySelectorAll(".item-desc-custom").forEach(input => {
+    input.addEventListener("input", function() {
+      const idx = parseInt(this.getAttribute("data-index"), 10);
+      facturacionItems[idx].desc = this.value;
+      updatePrintTemplate();
+    });
+  });
+  tbody.querySelectorAll(".item-price").forEach(input => {
     input.addEventListener("input", function() {
       formatFacturacionNumInput(this);
-      facturacionItems[this.getAttribute("data-index")].unitPrice = getUnformattedFacturacionNum(this.value);
+      const idx = parseInt(this.getAttribute("data-index"), 10);
+      facturacionItems[idx].unitPrice = getUnformattedFacturacionNum(this.value);
       updateFacturacionTotals();
       updatePrintTemplate();
     });
   });
-  document.querySelectorAll(".item-dcto").forEach(input => {
+  tbody.querySelectorAll(".item-dcto").forEach(input => {
     input.addEventListener("input", function() {
       formatFacturacionNumInput(this);
-      facturacionItems[this.getAttribute("data-index")].discount = getUnformattedFacturacionNum(this.value);
+      const idx = parseInt(this.getAttribute("data-index"), 10);
+      facturacionItems[idx].discount = getUnformattedFacturacionNum(this.value);
       updateFacturacionTotals();
       updatePrintTemplate();
     });
   });
-  document.querySelectorAll(".btn-del-factura-row").forEach(btn => {
+  tbody.querySelectorAll(".btn-del-factura-row").forEach(btn => {
     btn.addEventListener("click", function() {
-      const idx = this.getAttribute("data-index");
+      const idx = parseInt(this.getAttribute("data-index"), 10);
       facturacionItems.splice(idx, 1);
+      if (facturacionItems.length === 0) {
+        facturacionItems.push({ rowType: "catalog", qty: 1, desc: "", unitPrice: 0, discount: 0 });
+      }
+      syncFacturacionSpecialSwitches();
       renderFacturacionItems();
       updatePrintTemplate();
     });
   });
 
+  syncFacturacionSpecialSwitches();
   const totalPagar = subtotal - totalDcto;
   document.getElementById("facturacion-subtotal").textContent = `$ ${subtotal.toLocaleString("es-CO")}`;
   document.getElementById("facturacion-descuento").textContent = `$ ${totalDcto.toLocaleString("es-CO")}`;
@@ -9419,9 +9909,15 @@ document.getElementById("form-facturacion").addEventListener("submit", async fun
     return;
   }
   
-  const invalidItems = facturacionItems.filter(i => !i.desc || i.desc === "");
+  const invalidItems = facturacionItems.filter(i => !i.desc || String(i.desc).trim() === "");
   if (invalidItems.length > 0) {
-    showCustomAlert("Todos los ítems deben tener un producto seleccionado.");
+    showCustomAlert("Todos los ítems deben tener un producto seleccionado o una descripción diligenciada.");
+    return;
+  }
+
+  const invalidDctoItem = facturacionItems.find(i => (Number(i.discount) || 0) > (Number(i.unitPrice) || 0));
+  if (invalidDctoItem) {
+    showCustomAlert(`El valor de descuento no puede superar el valor unitario en "${invalidDctoItem.desc}".`, "warning");
     return;
   }
 
@@ -9471,12 +9967,16 @@ document.getElementById("form-facturacion").addEventListener("submit", async fun
     ciudad: document.getElementById("facturacion-ciudad").value,
     correo: document.getElementById("facturacion-correo").value.trim().toUpperCase(),
     observaciones: document.getElementById("facturacion-observaciones").value.trim().toUpperCase(),
-    items: facturacionItems.map(item => ({
-      qty: item.qty,
-      desc: item.desc.trim().toUpperCase(),
-      unitPrice: item.unitPrice,
-      discount: item.discount
-    })),
+    items: facturacionItems.map(item => {
+      const rType = inferFacturaItemRowType(item);
+      return {
+        rowType: rType,
+        qty: Math.max(1, parseInt(item.qty, 10) || 1),
+        desc: rType === "shipping" ? "Envío" : item.desc.trim().toUpperCase(),
+        unitPrice: Number(item.unitPrice) || 0,
+        discount: Number(item.discount) || 0
+      };
+    }),
     total: totalPagar
   };
 

@@ -38,8 +38,7 @@ class AuditedIndexedModel(models.Model):
                 extracted_sku = first_item.get('sku') or first_item.get('desc')
         if extracted_sku:
             self.sku = str(extracted_sku)[:255]
-            if not self.product_id:
-                self.product_id = str(extracted_sku)[:255]
+            self.product_id = str(extracted_sku)[:255]
 
         # Sucursal / Bodega / Punto de Venta
         sucursal = d.get('warehouse') or d.get('originWarehouse') or d.get('pve') or d.get('sucursal_id')

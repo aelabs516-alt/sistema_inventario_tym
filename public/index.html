@@ -434,7 +434,7 @@
               <div id="tab-productos" class="tab-panel active">
                 <div class="grid-2col">
                   <div class="card">
-                    <div class="card-header"><h5>Nuevo Producto</h5></div>
+                    <div class="card-header"><h5 id="prod-form-title">Nuevo Producto</h5></div>
                     <div class="card-body">
                       <form id="form-create-product">
                         <div class="form-row">
@@ -501,7 +501,8 @@
                             </div>
                           </div>
                         </div>
-                        <button type="submit" class="btn btn-primary btn-block"><i data-lucide="save"></i> Guardar Producto</button>
+                        <button type="submit" id="btn-save-product" class="btn btn-primary btn-block"><i data-lucide="save"></i> Guardar Producto</button>
+                        <button type="button" id="btn-cancel-edit-product" class="btn btn-secondary btn-block hidden" style="margin-top: 8px;"><i data-lucide="x"></i> Cancelar Edición</button>
                       </form>
                     </div>
                   </div>
@@ -1740,9 +1741,29 @@
 
                 <!-- Tabla de Productos -->
                 <div class="card mb-4">
-                  <div class="card-header d-flex justify-content-between align-items-center">
-                    <h5>Ítems del Documento</h5>
-                    <button type="button" id="btn-add-factura-row" class="btn btn-secondary btn-sm"><i data-lucide="plus"></i> Agregar Fila</button>
+                  <div class="card-header d-flex justify-content-between align-items-center" style="flex-wrap: wrap; gap: 12px;">
+                    <h5 style="margin: 0;">Ítems del Documento</h5>
+                    <div id="facturacion-items-actions" style="display: flex; align-items: center; gap: 16px; flex-wrap: wrap;">
+                      <!-- Switch Agregar Envío -->
+                      <div style="display: flex; align-items: center; gap: 6px;">
+                        <span style="font-size: 12px; color: #0f766e; font-weight: bold;">Agregar Envío</span>
+                        <label class="switch" style="margin: 0;">
+                          <input type="checkbox" id="facturacion-toggle-envio">
+                          <span class="slider"></span>
+                        </label>
+                      </div>
+
+                      <!-- Switch Agregar Producto no creado -->
+                      <div style="display: flex; align-items: center; gap: 6px;">
+                        <span style="font-size: 12px; color: #7c3aed; font-weight: bold;">Agregar Producto no creado</span>
+                        <label class="switch" style="margin: 0;">
+                          <input type="checkbox" id="facturacion-toggle-custom-prod">
+                          <span class="slider"></span>
+                        </label>
+                      </div>
+
+                      <button type="button" id="btn-add-factura-row" class="btn btn-secondary btn-sm"><i data-lucide="plus"></i> Agregar Fila</button>
+                    </div>
                   </div>
                   <div class="card-body" style="padding: 0;">
                     <div class="table-responsive" style="max-height: 400px; overflow-y: auto;">
@@ -3000,6 +3021,28 @@
     </div>
   </div>
 
+  <!-- Modal Cantidad de Productos No Creados (Facturación) -->
+  <div id="modal-custom-prod-prompt" class="modal-wrapper hidden" style="z-index: 10060;">
+    <div class="modal-card" style="max-width: 420px;">
+      <div class="modal-header">
+        <h4>Agregar Producto no creado</h4>
+        <button type="button" class="modal-close-btn" id="btn-close-custom-prod-prompt"><i data-lucide="x"></i></button>
+      </div>
+      <div class="modal-body">
+        <p style="margin-bottom: 10px;">¿Cuántos productos no creados desea agregar al documento?</p>
+        <div class="form-group" style="margin-bottom: 6px;">
+          <label for="input-custom-prod-qty">Cantidad de filas a agregar</label>
+          <input type="number" id="input-custom-prod-qty" class="form-control" min="1" max="100" value="1" autocomplete="off">
+        </div>
+        <small class="text-muted">Estos ítems quedarán únicamente en el documento actual y no se crearán en el catálogo de productos.</small>
+      </div>
+      <div class="modal-footer" style="display: flex; justify-content: flex-end; gap: 10px; margin-top: 15px;">
+        <button type="button" class="btn btn-secondary" id="btn-cancel-custom-prod-prompt">Cancelar</button>
+        <button type="button" class="btn btn-primary" id="btn-confirm-custom-prod-prompt">Agregar</button>
+      </div>
+    </div>
+  </div>
+
     <!-- ALERTS MODAL -->
   <div id="modal-custom-alert" class="modal-wrapper hidden" style="z-index: 10100;">
     <div class="modal-card" style="max-width: 400px; text-align: center;">
@@ -3267,6 +3310,6 @@
 
   <!-- Script Principal -->
   <script src="colombia_geodata.js"></script>
-  <script src="app.js?v=14"></script>
+  <script src="app.js?v=15"></script>
 </body>
 </html>
