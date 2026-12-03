@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&display=swap" rel="stylesheet">
   <!-- Stylesheet -->
-  <link rel="stylesheet" href="styles.css?v=7">
+  <link rel="stylesheet" href="styles.css?v=8">
   <!-- Chart.js -->
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <!-- SheetJS for Excel Import/Export -->
@@ -79,6 +79,8 @@
     <div id="sidebar-edge-trigger" class="sidebar-edge-trigger" title=" acerque el puntero para abrir el menú">
       <span class="sidebar-edge-pill"></span>
     </div>
+    <!-- Fondo táctil para cerrar el menú lateral en pantallas móviles/tablets -->
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
     
     <!-- MENÚ LATERAL IZQUIERDO -->
     <aside class="sidebar" id="app-sidebar">
@@ -199,6 +201,9 @@
         
         <!-- SECCIÓN IZQUIERDA: IDENTIDAD -->
         <div class="header-left">
+          <button type="button" id="btn-mobile-menu-toggle" class="mobile-menu-btn" title="Abrir menú de navegación" aria-label="Abrir menú de navegación">
+            <i data-lucide="menu"></i>
+          </button>
           <h1 class="app-title">Inventario 360°</h1>
         </div>
 
@@ -285,7 +290,7 @@
           </div>
 
           <!-- Filtros en una sola fila -->
-          <div class="card filter-card" style="position: sticky; top: 0; z-index: 100; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1);">
+          <div class="card filter-card sticky-filter-bar" style="position: sticky; top: 0; z-index: 100; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1);">
             <div class="card-body db-filter-row">
               <div class="db-filter-group">
                 <label class="db-filter-label"><i data-lucide="calendar"></i> Años</label>
@@ -655,10 +660,10 @@
                           <label for="backup-emails">Correos Electrónicos (Separados por coma)</label>
                           <input type="text" id="backup-emails" required placeholder="admin@tecnologiaymovilidad.com, backups@empresa.com">
                         </div>
-                        <div style="display: flex; gap: 10px;">
-                          <button type="submit" class="btn btn-primary" style="flex: 1;"><i data-lucide="save"></i> Guardar</button>
-                          <button type="button" id="btn-trigger-backup" class="btn btn-success" style="flex: 1;"><i data-lucide="play"></i> Ejecutar Ahora</button>
-                          <button type="button" id="btn-restore-backup" class="btn btn-danger" style="flex: 1;"><i data-lucide="upload"></i> Restaurar Backup</button>
+                        <div class="backup-actions-row">
+                          <button type="submit" class="btn btn-primary"><i data-lucide="save"></i> Guardar</button>
+                          <button type="button" id="btn-trigger-backup" class="btn btn-success"><i data-lucide="play"></i> Ejecutar Ahora</button>
+                          <button type="button" id="btn-restore-backup" class="btn btn-danger"><i data-lucide="upload"></i> Restaurar Backup</button>
                           <input type="file" id="file-restore-backup" accept=".json" class="hidden">
                         </div>
                       </form>
@@ -856,13 +861,13 @@
             <p>Consulte y configure los precios y la garantía de todos los productos creados en el sistema.</p>
           </div>
 
-          <div class="card filter-card" style="position: sticky; top: 0; z-index: 100; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1);">
+          <div class="card filter-card sticky-filter-bar" style="position: sticky; top: 0; z-index: 100; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1);">
             <div class="card-body">
-              <div class="d-flex align-items-center justify-content-between mb-3">
+              <div class="d-flex align-items-center justify-content-between mb-3" style="flex-wrap: wrap; gap: 10px;">
                 <h5 class="card-title mb-0"><i data-lucide="filter"></i> Filtros de Búsqueda</h5>
                 <button class="btn btn-secondary btn-sm" id="btn-clear-info-prod-filters"><i data-lucide="x-circle"></i> Limpiar Filtros</button>
               </div>
-              <div class="filters-grid" style="grid-template-columns: repeat(3, 1fr) !important;">
+              <div class="filters-grid filters-grid-3">
                 <div class="db-filter-group">
                   <label class="db-filter-label"><i data-lucide="search"></i> Buscar Producto</label>
                   <input type="text" id="info-prod-search" class="form-control" placeholder="Nombre del producto...">
@@ -891,7 +896,7 @@
               <button class="btn btn-primary btn-sm" id="btn-save-info-productos"><i data-lucide="save"></i> Guardar Cambios</button>
             </div>
             <div class="card-body">
-              <div class="table-responsive" style="max-height: calc(100vh - 350px); overflow-y: auto;">
+              <div class="table-responsive module-table-scroll" style="max-height: calc(100vh - 350px); overflow-y: auto;">
                 <table class="table table-striped table-hover" id="table-info-productos">
                   <thead style="position: sticky; top: 0; z-index: 10; background: #f8fafc; box-shadow: 0 2px 2px -1px rgba(0,0,0,0.1);">
                     <tr>
@@ -1129,7 +1134,7 @@
                         <input type="text" id="exit-client-nombre" placeholder="Nombre completo" class="form-control form-control-sm">
                       </div>
                       
-                      <div class="grid-2col" style="grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 0;">
+                      <div class="form-grid-2 compact-gap">
                         <div class="form-group" style="margin-bottom: 0;">
                           <label for="exit-client-cedula" style="font-size: 11px; margin-bottom: 2px;">Cédula</label>
                           <input type="text" id="exit-client-cedula" placeholder="Cédula / CC" class="form-control form-control-sm">
@@ -1179,7 +1184,7 @@
                         <option value="WhatsApp">WhatsApp</option>
                       </select>
                     </div>
-                    <div class="grid-2col" style="grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+                    <div class="form-grid-2" style="margin-bottom: 12px;">
                       <div class="form-group" style="margin-bottom: 0; display: flex; flex-direction: column; justify-content: flex-end;">
                         <label style="margin-bottom: auto; padding-bottom: 6px;">MasterShop</label>
                         <input type="hidden" id="exit-mastershop" value="No">
@@ -1489,7 +1494,7 @@
                 <label class="db-filter-label"><i data-lucide="search"></i> Buscar Producto</label>
                 <input type="text" id="stock-basic-filter-product-name" class="form-control" placeholder="Nombre del producto...">
               </div>
-              <div class="filters-grid" style="grid-template-columns: repeat(3, 1fr);">
+              <div class="filters-grid filters-grid-3">
                 <div class="db-filter-group">
                   <label class="db-filter-label"><i data-lucide="tag"></i> Categoría</label>
                   <select id="stock-basic-filter-categories" multiple class="custom-select-multi db-select" data-placeholder="Todas las categorías">
@@ -1579,9 +1584,9 @@
           <!-- Configuración de Días y Filtros -->
           <div class="card filter-card" style="margin-bottom: 20px;">
             <div class="card-body">
-              <div style="display: flex; flex-wrap: wrap; gap: 18px; align-items: flex-end; justify-content: space-between; padding-bottom: 16px; margin-bottom: 16px; border-bottom: 1px solid var(--border-color);">
-                <div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end;">
-                  <div class="form-group" style="margin-bottom: 0; min-width: 210px;">
+              <div class="br-config-top" style="display: flex; flex-wrap: wrap; gap: 18px; align-items: flex-end; justify-content: space-between; padding-bottom: 16px; margin-bottom: 16px; border-bottom: 1px solid var(--border-color);">
+                <div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; flex: 1 1 auto; min-width: 0;">
+                  <div class="form-group" style="margin-bottom: 0; min-width: min(210px, 100%); flex: 1 1 180px;">
                     <label for="baja-rotacion-dias-input" class="db-filter-label"><i data-lucide="clock"></i> Tiempo sin ventas (días)</label>
                     <input type="number" id="baja-rotacion-dias-input" min="1" max="3650" value="30" class="form-control" style="font-weight: 700;">
                   </div>
@@ -1593,7 +1598,7 @@
                     <button type="button" class="btn btn-secondary btn-sm br-preset-btn" data-days="180">180 días</button>
                   </div>
                 </div>
-                <div>
+                <div class="br-save-wrap">
                   <button type="button" id="btn-save-baja-rotacion-dias" class="btn btn-primary">
                     <i data-lucide="save"></i> Establecer Tiempo en el Sistema
                   </button>
@@ -1601,7 +1606,7 @@
               </div>
 
               <!-- Filtros de búsqueda rápida -->
-              <div style="display: grid; grid-template-columns: 2fr 1fr 1fr auto; gap: 14px; align-items: end;" class="br-filters-grid">
+              <div class="br-filters-grid">
                 <div class="form-group" style="margin-bottom: 0;">
                   <label for="br-search-input" class="db-filter-label"><i data-lucide="search"></i> Buscar Producto o SKU</label>
                   <input type="text" id="br-search-input" class="form-control" placeholder="Escriba nombre o código SKU...">
@@ -1666,10 +1671,10 @@
             <p>Generación y cálculo de Cotizaciones, Pre-Facturas y Facturas de Venta.</p>
           </div>
 
-          <div style="display: flex; gap: 20px; align-items: flex-start;">
+          <div class="facturacion-split-layout">
             
             <!-- COLUMNA IZQUIERDA: FORMULARIO Y CONTROLES -->
-            <div style="flex: 1; min-width: 0;">
+            <div class="facturacion-form-col">
               <!-- Selectores de Documento -->
               <div class="card mb-4" style="position: relative; z-index: 50; overflow: visible;">
                 <div class="card-body" style="padding: 15px;">
@@ -1678,7 +1683,7 @@
                     <button type="button" class="btn btn-primary btn-doc-type" data-type="Cotización">Cotización</button>
                     <button type="button" class="btn btn-secondary btn-doc-type" data-type="Pre-Factura">Pre-Factura</button>
                     <button type="button" class="btn btn-secondary btn-doc-type" data-type="Factura De Venta">Factura</button>
-                    <h4 id="facturacion-doc-title" style="margin-left: auto; color: var(--primary);">Cotización No. <span id="facturacion-consecutivo">0001</span></h4>
+                    <h4 id="facturacion-doc-title" class="facturacion-doc-title">Cotización No. <span id="facturacion-consecutivo">0001</span></h4>
                   </div>
                   <hr style="margin: 15px 0; border-color: #e2e8f0;">
                   <div class="form-group" style="margin-bottom: 0; position: relative;">
@@ -1790,8 +1795,8 @@
                 <div class="card mb-4">
                   <div class="card-body">
                     <div class="d-flex" style="gap: 20px; flex-wrap: wrap;">
-                      <div class="form-group" style="flex: 1; min-width: 200px;">
-                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+                      <div class="form-group" style="flex: 1 1 240px; min-width: 0;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px;">
                           <label style="margin: 0;">Observaciones</label>
                           <div style="display: flex; align-items: center; gap: 15px; flex-wrap: wrap;">
                             
@@ -1826,7 +1831,7 @@
                         </div>
                         <textarea id="facturacion-observaciones" rows="4" placeholder="Notas adicionales..."></textarea>
                       </div>
-                      <div style="width: 300px; background: var(--bg-main); padding: 15px; border-radius: var(--radius-sm);">
+                      <div class="facturacion-totals-box">
                         <div class="d-flex justify-content-between mb-2">
                           <span style="font-weight: 600;">TOTAL</span>
                           <span id="facturacion-subtotal">$ 0</span>
@@ -1845,7 +1850,7 @@
                   </div>
                 </div>
 
-                <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+                <div class="facturacion-submit-actions" style="display: flex; gap: 10px; flex-wrap: wrap;">
                   <button type="submit" id="btn-export-factura" class="btn btn-primary btn-lg" style="flex: 1;"><i data-lucide="download"></i> Generar y Exportar PDF</button>
                   <button type="button" id="btn-delete-factura-doc" class="btn btn-danger btn-lg hidden"><i data-lucide="trash-2"></i> Eliminar Documento</button>
                   <button type="button" id="btn-cancel-edit-factura" class="btn btn-secondary btn-lg hidden"><i data-lucide="x"></i> Nuevo / Cancelar</button>
@@ -1853,9 +1858,9 @@
               </form>
             </div>
           <!-- COLUMNA DERECHA: VISUALIZADOR -->
-            <div style="flex: 0 0 520px; background: #e2e8f0; padding: 20px; border-radius: 8px; position: sticky; top: 20px; box-sizing: content-box; z-index: 10;">
+            <div id="factura-preview-panel" class="facturacion-preview-col">
               <h5 style="text-align: center; margin-bottom: 15px; color: #475569;"><i data-lucide="eye"></i> Vista Previa en Tiempo Real</h5>
-              <div style="width: 520px; height: 673px; overflow: hidden; border-radius: 4px; box-shadow: 0 10px 25px rgba(0,0,0,0.15);">
+              <div id="factura-preview-viewport" class="facturacion-preview-viewport">
                 <div id="factura-print-template" style="width: 816px; height: 1056px; background: white; transform: scale(0.637); transform-origin: top left; padding: 48px; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; color: #333; position: relative; box-sizing: border-box;">
                   <!-- Cabecera -->
                   <div style="display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #0f766e; padding-bottom: 20px; margin-bottom: 20px;">
@@ -2041,7 +2046,7 @@
           <div class="card">
             <div class="card-header"><h5>Historial de Operaciones</h5></div>
             <div class="card-body">
-              <div class="search-bar-row" style="gap: 15px; position: sticky; top: 0; background: var(--bg-secondary); z-index: 50; padding-bottom: 10px; border-bottom: 1px solid var(--border-color); margin-bottom: 15px; align-items: flex-end;">
+              <div class="search-bar-row docs-filter-bar sticky-filter-bar" style="gap: 15px; position: sticky; top: 0; background: var(--bg-secondary); z-index: 50; padding-bottom: 10px; border-bottom: 1px solid var(--border-color); margin-bottom: 15px; align-items: flex-end;">
                 <div class="form-group flex-1" style="margin-bottom: 0;">
                   <label for="search-docs-product" style="font-size: 11px; font-weight: 600; color: #475569; margin-bottom: 4px;">Nombre de Producto</label>
                   <input type="text" id="search-docs-product" placeholder="Buscar por Nombre de Producto (Ej: Cable)">
@@ -2074,7 +2079,7 @@
                 </div>
               </div>
 
-              <div class="table-responsive" style="max-height: calc(100vh - 300px); overflow-y: auto; position: relative; z-index: 1;">
+              <div class="table-responsive module-table-scroll" style="max-height: calc(100vh - 300px); overflow-y: auto; position: relative; z-index: 1;">
                 <table class="table table-striped table-hover" id="table-docs-history">
                   <thead style="position: sticky; top: 0; z-index: 10; background: #f8fafc; box-shadow: 0 2px 2px -1px rgba(0,0,0,0.1);">
                     <tr>
@@ -2114,7 +2119,7 @@
                     <input type="text" id="reserva-name" required placeholder="Nombre del cliente">
                   </div>
                   
-                  <div class="grid-2col" style="grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+                  <div class="form-grid-2" style="margin-bottom: 12px;">
                     <div class="form-group" style="margin-bottom: 0;">
                       <label for="reserva-id"><i data-lucide="credit-card"></i> Cédula</label>
                       <input type="text" id="reserva-id" required placeholder="Cédula de ciudadanía">
@@ -2132,7 +2137,7 @@
                     </select>
                   </div>
 
-                  <div class="grid-2col" style="grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+                  <div class="form-grid-2" style="margin-bottom: 12px;">
                     <div class="form-group" style="margin-bottom: 0;">
                       <label for="reserva-amount"><i data-lucide="dollar-sign"></i> Valor Abonado ($)</label>
                       <input type="text" id="reserva-amount" inputmode="numeric" placeholder="0" autocomplete="off" required>
@@ -2224,7 +2229,7 @@
                   <div class="tab-panel" id="panel-garantia-tym">
                     <form id="form-garantia-tym">
                       <!-- Row 1: Fecha venta | Fecha Ingreso a garantía -->
-                      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+                      <div class="form-grid-2" style="margin-bottom: 12px;">
                         <div class="form-group" style="margin-bottom: 0;">
                           <label for="garantia-tym-fecha-venta"><i data-lucide="calendar"></i> Fecha de Venta</label>
                           <input type="date" id="garantia-tym-fecha-venta" required>
@@ -2242,7 +2247,7 @@
                       </div>
 
                       <!-- Row 3: EAN | Producto -->
-                      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+                      <div class="form-grid-2" style="margin-bottom: 12px;">
                         <div class="form-group" style="margin-bottom: 0;">
                           <label for="garantia-tym-ean"><i data-lucide="barcode"></i> EAN</label>
                           <input type="text" id="garantia-tym-ean" placeholder="Código EAN" required>
@@ -2256,7 +2261,7 @@
                       </div>
 
                       <!-- Row 4: ¿Aplica Garantía? | ¿Se solicita a proveedor la Pieza? -->
-                      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+                      <div class="form-grid-2" style="margin-bottom: 12px;">
                         <div class="form-group" style="margin-bottom: 0;">
                           <div style="display: flex; justify-content: space-between; align-items: center; background: var(--bg-secondary); padding: 8px 12px; border-radius: var(--radius-sm); border: 1px solid var(--border-color); height: 100%;">
                             <label for="garantia-tym-aplica" style="margin-bottom: 0; cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 0.85rem;">
@@ -2297,7 +2302,7 @@
                   <div class="tab-panel" id="panel-garantia-me">
                     <form id="form-garantia-me">
                       <!-- Row 1: Fecha venta | Fecha Ingreso a garantía -->
-                      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+                      <div class="form-grid-2" style="margin-bottom: 12px;">
                         <div class="form-group" style="margin-bottom: 0;">
                           <label for="garantia-me-fecha-venta"><i data-lucide="calendar"></i> Fecha de Venta</label>
                           <input type="date" id="garantia-me-fecha-venta" required>
@@ -2315,7 +2320,7 @@
                       </div>
 
                       <!-- Row 3: EAN | Producto -->
-                      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+                      <div class="form-grid-2" style="margin-bottom: 12px;">
                         <div class="form-group" style="margin-bottom: 0;">
                           <label for="garantia-me-ean"><i data-lucide="barcode"></i> EAN</label>
                           <input type="text" id="garantia-me-ean" placeholder="Código EAN" required>
@@ -2352,7 +2357,7 @@
                         </div>
 
                         <!-- Switch ¿Aplica Garantía? | ¿Se solicita a proveedor la pieza? -->
-                        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 8px;">
+                        <div class="form-grid-2" style="margin-bottom: 8px;">
                           <div class="form-group" style="margin-bottom: 0;">
                             <div style="display: flex; justify-content: space-between; align-items: center; background: var(--bg-secondary); padding: 8px 12px; border-radius: var(--radius-sm); border: 1px solid var(--border-color); height: 100%;">
                               <label for="garantia-me-aplica" style="margin-bottom: 0; cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 0.85rem;">
@@ -2455,7 +2460,7 @@
             <p>Módulo para solicitar y controlar la recepción de repuestos o accesorios ME de los proveedores.</p>
           </div>
 
-          <div class="grid-2col" style="grid-template-columns: 1fr 1fr;">
+          <div class="grid-2col grid-equal-2col">
             <!-- Formulario de Registro -->
             <div class="card">
               <div class="card-header"><h5>Nueva Solicitud de Accesorio</h5></div>
@@ -2474,7 +2479,7 @@
                   </div>
 
                   <!-- Row 2: Cantidad | ¿Es garantía? -->
-                  <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 8px;">
+                  <div class="form-grid-2" style="margin-bottom: 8px;">
                     <div class="form-group" style="margin-bottom: 0;">
                       <label for="pedido-cantidad"><i data-lucide="hash"></i> Cantidad Actual</label>
                       <input type="number" id="pedido-cantidad" min="1" value="1" placeholder="1">
@@ -2494,7 +2499,7 @@
 
                   <!-- Campos Condicionales de Garantía (Row 3) -->
                   <div id="pedido-cond-garantia" class="hidden" style="margin-bottom: 8px;">
-                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+                    <div class="form-grid-2">
                       <div class="form-group" style="margin-bottom: 0;">
                         <label for="pedido-producto-garantia"><i data-lucide="package"></i> Producto ME Relacionado</label>
                         <select id="pedido-producto-garantia">
@@ -2599,7 +2604,7 @@
             <p>Módulo independiente para la creación ágil de etiquetas y rótulos de despacho.</p>
           </div>
 
-          <div class="grid-2col" style="grid-template-columns: 1fr 1.2fr; gap: 24px; align-items: start;">
+          <div class="grid-2col rotulos-layout-grid">
             
             <!-- Columna Formulario -->
             <div class="card">
@@ -2610,14 +2615,14 @@
                 <!-- Selector Inicial -->
                 <div class="form-group">
                   <label style="display: block; margin-bottom: 8px;"><i data-lucide="layers"></i> Seleccione el Tipo de Rótulo</label>
-                  <div class="btn-group-row" style="display: flex; gap: 10px;">
-                    <button type="button" class="btn btn-block btn-outline-primary active" id="btn-select-label-tym" style="flex: 1; display: flex; justify-content: center; align-items: center; gap: 8px;">
+                  <div class="btn-group-row rotulo-type-selector" style="display: flex; gap: 10px; flex-wrap: wrap;">
+                    <button type="button" class="btn btn-block btn-outline-primary active" id="btn-select-label-tym" style="flex: 1 1 130px; display: flex; justify-content: center; align-items: center; gap: 8px;">
                       <i data-lucide="smartphone"></i> Rótulo T&M
                     </button>
-                    <button type="button" class="btn btn-block btn-outline-secondary" id="btn-select-label-me" style="flex: 1; display: flex; justify-content: center; align-items: center; gap: 8px; margin-top: 0;">
+                    <button type="button" class="btn btn-block btn-outline-secondary" id="btn-select-label-me" style="flex: 1 1 130px; display: flex; justify-content: center; align-items: center; gap: 8px; margin-top: 0;">
                       <i data-lucide="zap"></i> Rótulo ME
                     </button>
-                    <button type="button" class="btn btn-block btn-outline-secondary" id="btn-select-label-energia" style="flex: 1; display: flex; justify-content: center; align-items: center; gap: 8px; margin-top: 0;">
+                    <button type="button" class="btn btn-block btn-outline-secondary" id="btn-select-label-energia" style="flex: 1 1 130px; display: flex; justify-content: center; align-items: center; gap: 8px; margin-top: 0;">
                       <i data-lucide="sun"></i> Rótulo Energía
                     </button>
                   </div>
@@ -2629,7 +2634,7 @@
                     <input type="text" id="rotulo-nombre" placeholder="Nombre completo del destinatario" required autocomplete="off">
                   </div>
                   
-                  <div class="grid-2col" style="grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+                  <div class="form-grid-2" style="margin-bottom: 12px;">
                     <div class="form-group" style="margin-bottom: 0;">
                       <label for="rotulo-cc"><i data-lucide="credit-card"></i> Cédula / CC</label>
                       <input type="text" id="rotulo-cc" placeholder="Documento de identidad" required autocomplete="off">
@@ -2640,7 +2645,7 @@
                     </div>
                   </div>
 
-                  <div class="grid-2col" style="grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+                  <div class="form-grid-2" style="margin-bottom: 12px;">
                     <div class="form-group" style="margin-bottom: 0;">
                       <label for="rotulo-departamento"><i data-lucide="map"></i> Departamento</label>
                       <select id="rotulo-departamento" required>
@@ -2661,7 +2666,7 @@
                   </div>
 
                   <div id="rotulo-me-extra-fields" class="hidden" style="margin-top: 12px; border-top: 1px solid var(--border-color); padding-top: 12px;">
-                    <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px;">
+                    <div class="form-grid-3">
                       <div class="form-group" style="margin-bottom: 0;">
                         <label for="rotulo-me-producto"><i data-lucide="box"></i> Producto</label>
                         <select id="rotulo-me-producto">
@@ -2691,13 +2696,15 @@
             </div>
 
             <!-- Columna Previsualización -->
-            <div class="card" style="position: sticky; top: 20px;">
+            <div class="card rotulo-preview-card">
               <div class="card-header" style="display: flex; justify-content: space-between; align-items: center;">
                 <h5>Vista Previa del Rótulo</h5>
                 <span class="badge badge-success" id="preview-badge-type">T&M</span>
               </div>
-              <div class="card-body" style="background: #e2e8f0; display: flex; justify-content: center; padding: 20px; border-radius: var(--radius-md); overflow: auto; min-height: 480px; align-items: center;">
+              <div class="card-body rotulo-preview-stage" id="rotulo-preview-stage">
                 
+                <!-- Envoltorio visual responsive (no altera dimensiones internas de exportación) -->
+                <div id="rotulo-visual-scaler" class="rotulo-visual-scaler">
                 <!-- Contenedor del Rótulo para Impresión -->
                 <div id="rotulo-pdf-container" style="background: white; width: 550px; height: 550px; box-shadow: var(--shadow-lg); border-radius: 8px; position: relative; overflow: hidden; display: flex; justify-content: center; align-items: center; flex-shrink: 0; box-sizing: border-box;">
                   <!-- Contenedor del Rótulo Escalado (Mantiene Aspecto) -->
@@ -2715,11 +2722,14 @@
                       </div>
                   </div>
                 </div>
+                </div>
 
               </div>
             </div>
+          </div>
+        </div>
 
-          </section>
+      </section>
 
     </main>
 
@@ -2762,7 +2772,7 @@
             <label for="reserva-ship-invoice">Factura</label>
             <input type="text" id="reserva-ship-invoice" required placeholder="Número de factura">
           </div>
-          <div class="grid-2col" style="grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+          <div class="form-grid-2" style="margin-bottom: 12px;">
             <div class="form-group" style="margin-bottom: 0;">
               <label for="reserva-ship-pay-method">Método pago valor restante</label>
               <select id="reserva-ship-pay-method">
@@ -3014,7 +3024,7 @@
           <input type="text" id="input-invoice-prompt" class="form-control" placeholder="Ej. 12345" autocomplete="off">
         </div>
       </div>
-      <div class="modal-footer" style="display: flex; justify-content: flex-end; gap: 10px; margin-top: 15px;">
+      <div class="modal-footer">
         <button class="btn btn-secondary" id="btn-cancel-invoice-prompt">Cancelar</button>
         <button class="btn btn-primary" id="btn-confirm-invoice-prompt">Aceptar</button>
       </div>
@@ -3036,7 +3046,7 @@
         </div>
         <small class="text-muted">Estos ítems quedarán únicamente en el documento actual y no se crearán en el catálogo de productos.</small>
       </div>
-      <div class="modal-footer" style="display: flex; justify-content: flex-end; gap: 10px; margin-top: 15px;">
+      <div class="modal-footer">
         <button type="button" class="btn btn-secondary" id="btn-cancel-custom-prod-prompt">Cancelar</button>
         <button type="button" class="btn btn-primary" id="btn-confirm-custom-prod-prompt">Agregar</button>
       </div>
@@ -3172,29 +3182,29 @@
   <!-- MODAL OBLIGATORIO DE FACTURA DE VENTA DESDE MÓDULO VENTAS (ME / ACCESORIOS ME) -->
   <div id="modal-venta-factura" class="modal-wrapper hidden" style="z-index: 10050;">
     <div class="modal-card modal-venta-factura-card">
-      <div class="modal-header" style="border-bottom: 2px solid var(--primary); padding-bottom: 12px;">
-        <div>
+      <div class="modal-header modal-vf-header" style="border-bottom: 2px solid var(--primary); padding-bottom: 12px;">
+        <div style="min-width: 0; flex: 1 1 240px;">
           <h4 style="margin: 0; display: flex; align-items: center; gap: 8px; color: var(--text-main);">
-            <i data-lucide="file-spreadsheet" style="color: var(--primary);"></i>
-            Generar Factura de Venta — Salida ME / Accesorios ME
+            <i data-lucide="file-spreadsheet" style="color: var(--primary); flex-shrink: 0;"></i>
+            <span>Generar Factura de Venta — Salida ME / Accesorios ME</span>
           </h4>
-          <small style="color: var(--text-muted);">Complete los datos faltantes para emitir la factura y procesar la salida</small>
+          <small style="color: var(--text-muted); display: block; margin-top: 2px;">Complete los datos faltantes para emitir la factura y procesar la salida</small>
         </div>
-        <div style="display: flex; align-items: center; gap: 12px;">
-          <span class="badge badge-teal" style="font-size: 0.9rem; padding: 6px 12px;">
-            Factura De Venta No. <strong id="vf-consecutivo">FAC-1001</strong>
+        <div class="modal-vf-header-right">
+          <span class="badge badge-teal" style="font-size: 0.85rem; padding: 6px 10px; white-space: nowrap;">
+            Factura No. <strong id="vf-consecutivo">FAC-1001</strong>
           </span>
           <button type="button" class="modal-close-btn" id="btn-close-venta-factura" title="Volver a Ventas"><i data-lucide="x"></i></button>
         </div>
       </div>
 
-      <div class="modal-body" style="max-height: calc(90vh - 90px); overflow-y: auto; padding-top: 14px;">
+      <div class="modal-body" style="padding-top: 14px;">
         <div style="background: rgba(1, 140, 140, 0.08); border-left: 4px solid var(--primary); padding: 10px 14px; border-radius: 6px; margin-bottom: 16px; font-size: 0.83rem; color: var(--text-main);">
           <strong>Regla obligatoria:</strong> Toda salida de productos <strong>ME</strong> o <strong>Accesorios ME</strong> requiere emitir su Factura de Venta inmediatamente. Los datos capturados en Ventas ya fueron cargados.
         </div>
 
         <form id="form-venta-factura">
-          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 16px;">
+          <div class="vf-form-grid">
             <div class="form-group" style="margin-bottom: 0;">
               <label for="vf-fecha">Fecha *</label>
               <input type="date" id="vf-fecha" class="form-control" required>
@@ -3253,8 +3263,8 @@
           </div>
 
           <!-- Observaciones, Toggles y Totales -->
-          <div style="display: flex; gap: 18px; flex-wrap: wrap; align-items: flex-start; margin-bottom: 16px;">
-            <div style="flex: 1; min-width: 260px;">
+          <div class="vf-summary-row">
+            <div class="vf-obs-col">
               <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 8px;">
                 <label for="vf-observaciones" style="margin: 0; font-weight: 600;">Observaciones</label>
                 <div style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap;">
@@ -3278,7 +3288,7 @@
               <textarea id="vf-observaciones" rows="3" class="form-control" placeholder="Notas u observaciones adicionales de la factura..."></textarea>
             </div>
 
-            <div style="width: 280px; background: var(--bg-primary); border: 1px solid var(--border-color); padding: 14px; border-radius: var(--radius-sm);">
+            <div class="vf-totals-box">
               <div class="d-flex justify-content-between mb-2">
                 <span style="font-weight: 600;">TOTAL</span>
                 <span id="vf-subtotal">$ 0</span>
@@ -3295,7 +3305,7 @@
             </div>
           </div>
 
-          <div style="display: flex; justify-content: flex-end; gap: 12px; flex-wrap: wrap; border-top: 1px solid var(--border-color); padding-top: 14px;">
+          <div class="vf-footer-actions">
             <button type="button" class="btn btn-secondary" id="btn-cancel-venta-factura">
               Volver a Ventas (Sin Procesar)
             </button>
@@ -3310,6 +3320,6 @@
 
   <!-- Script Principal -->
   <script src="colombia_geodata.js"></script>
-  <script src="app.js?v=15"></script>
+  <script src="app.js?v=16"></script>
 </body>
 </html>

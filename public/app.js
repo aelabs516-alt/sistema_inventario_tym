@@ -634,7 +634,12 @@ function initNavigation() {
         // Disparar recargas específicas de módulo
         onModuleOpen(target);
       }
-      if (typeof collapseSidebarIfAutoHide === "function") {
+      if (window.innerWidth <= 1024) {
+        const sb = document.getElementById("app-sidebar");
+        const bd = document.getElementById("sidebar-backdrop");
+        if (sb) sb.classList.add("sidebar-collapsed");
+        if (bd) bd.classList.add("hidden");
+      } else if (typeof collapseSidebarIfAutoHide === "function") {
         collapseSidebarIfAutoHide(180);
       }
     };
@@ -678,8 +683,14 @@ function onModuleOpen(moduleId) {
     initPedidosAccesoriosModule();
   } else if (moduleId === "module-rotulos") {
     initRotulosModule();
+    if (typeof syncRotuloPreviewScale === "function") {
+      requestAnimationFrame(syncRotuloPreviewScale);
+    }
   } else if (moduleId === "module-facturacion") {
     initFacturacionModule();
+    if (typeof syncFacturaPreviewScale === "function") {
+      requestAnimationFrame(syncFacturaPreviewScale);
+    }
   }
   
   // Re-iniciar iconos de Lucide solo dentro del módulo activo para máxima velocidad
@@ -5237,8 +5248,13 @@ document.getElementById("btn-close-edit-ingreso-list").onclick = () => {
 // Detalle Modal
 function openDocumentDetailModal(id, type) {
   const modal = document.getElementById("modal-container");
+  const modalCard = modal ? modal.querySelector(".modal-card") : null;
   const modalTitle = document.getElementById("modal-title");
   const modalContent = document.getElementById("modal-content");
+  const isFacturaDetail = type === "Facturación" || type === "Facturacion" || Boolean(type && type.toLowerCase().includes("factur"));
+  if (modalCard) {
+    modalCard.classList.toggle("modal-card-lg", isFacturaDetail);
+  }
 
   modalTitle.textContent = `Detalles del Documento: ${id}`;
   modalContent.innerHTML = "";
@@ -5270,20 +5286,20 @@ function openDocumentDetailModal(id, type) {
     const totalDctoCalc = doc.items ? doc.items.reduce((sum, i) => sum + (i.qty * i.discount), 0) : 0;
     
     modalContent.innerHTML = `
-      <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 24px; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 800px; margin: 0 auto; box-shadow: 0 4px 6px rgba(0,0,0,0.05); color: #333;">
+      <div class="modal-invoice-shell">
         <!-- Top Actions Bar in modal -->
-        <div style="display: flex; justify-content: flex-end; margin-bottom: 20px; gap: 8px;">
+        <div style="display: flex; justify-content: flex-end; flex-wrap: wrap; margin-bottom: 16px; gap: 8px;">
           <button class="btn btn-primary" id="btn-re-export-pdf" style="display: flex; align-items: center; gap: 6px;">
             <i data-lucide="download"></i> Exportar PDF (A4)
           </button>
         </div>
         
         <!-- Printable area inside modal -->
-        <div id="modal-invoice-print-area" style="background: white; padding: 30px; border: 1px solid #cbd5e1; box-sizing: border-box;">
+        <div id="modal-invoice-print-area" class="modal-invoice-print-area">
           <!-- Cabecera -->
-          <div style="display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #0f766e; padding-bottom: 15px; margin-bottom: 15px;">
-            <div>
-              <h2 style="margin: 0 0 5px 0; font-size: 22px; font-weight: 300;">${doc.subType || doc.docType || 'Factura'} No. <span style="font-weight: bold; color: #0f766e;">${doc.id}</span></h2>
+          <div class="modal-invoice-header">
+            <div style="min-width: 0;">
+              <h2 style="margin: 0 0 5px 0; font-size: 20px; font-weight: 300; word-break: break-word;">${doc.subType || doc.docType || 'Factura'} No. <span style="font-weight: bold; color: #0f766e;">${doc.id}</span></h2>
               <h4 style="margin: 0 0 5px 0; color: #0f766e; font-size: 13px;">TECNOLOGÍA Y MOVILIDAD SAS</h4>
               <div style="font-size: 11px; line-height: 1.4;">
                 <div>NIT 901.818.992-1</div>
@@ -5292,49 +5308,50 @@ function openDocumentDetailModal(id, type) {
                 <div>Itagüí - Colombia</div>
               </div>
             </div>
-            <div style="text-align: right;">
-              <img src="${logoSrc}" style="max-width: 140px; max-height: 80px; object-fit: contain;">
+            <div style="text-align: right; flex-shrink: 0;">
+              <img src="${logoSrc}" style="max-width: 130px; max-height: 76px; object-fit: contain;">
             </div>
           </div>
           
           <!-- Datos Cliente -->
           <div style="margin-bottom: 15px; font-size: 12px; line-height: 1.5;">
             <div style="display: flex; margin-bottom: 3px;">
-              <div style="width: 80px; font-weight: bold;">Fecha:</div>
+              <div style="width: 80px; flex-shrink: 0; font-weight: bold;">Fecha:</div>
               <div style="text-transform: uppercase;">${doc.date}</div>
             </div>
-            <div style="display: flex; margin-bottom: 3px;">
-              <div style="flex: 1; display: flex;">
-                <div style="width: 80px; font-weight: bold;">Nombre:</div>
-                <div style="flex: 1; text-transform: uppercase;">${doc.client}</div>
+            <div class="modal-invoice-pair-row">
+              <div style="flex: 1; display: flex; min-width: 0;">
+                <div style="width: 80px; flex-shrink: 0; font-weight: bold;">Nombre:</div>
+                <div style="flex: 1; text-transform: uppercase; word-break: break-word;">${doc.client}</div>
               </div>
-              <div style="flex: 1; display: flex;">
-                <div style="width: 80px; font-weight: bold; margin-left: 10px;">Teléfono:</div>
+              <div style="flex: 1; display: flex; min-width: 0;">
+                <div style="width: 80px; flex-shrink: 0; font-weight: bold;">Teléfono:</div>
                 <div style="text-transform: uppercase;">${doc.telefono || '-'}</div>
               </div>
             </div>
-            <div style="display: flex; margin-bottom: 3px;">
-              <div style="flex: 1; display: flex;">
-                <div style="width: 80px; font-weight: bold;">NIT / C.C.:</div>
+            <div class="modal-invoice-pair-row">
+              <div style="flex: 1; display: flex; min-width: 0;">
+                <div style="width: 80px; flex-shrink: 0; font-weight: bold;">NIT / C.C.:</div>
                 <div style="text-transform: uppercase;">${doc.nit || '-'}</div>
               </div>
-              <div style="flex: 1; display: flex;">
-                <div style="width: 80px; font-weight: bold; margin-left: 10px;">Ciudad:</div>
-                <div style="text-transform: uppercase;">${doc.ciudad ? (doc.ciudad + ' - ' + (doc.departamento || '')).toUpperCase() : '-'}</div>
+              <div style="flex: 1; display: flex; min-width: 0;">
+                <div style="width: 80px; flex-shrink: 0; font-weight: bold;">Ciudad:</div>
+                <div style="text-transform: uppercase; word-break: break-word;">${doc.ciudad ? (doc.ciudad + ' - ' + (doc.departamento || '')).toUpperCase() : '-'}</div>
               </div>
             </div>
             <div style="display: flex; margin-bottom: 3px;">
-              <div style="width: 80px; font-weight: bold;">Dirección:</div>
-              <div style="flex: 1; text-transform: uppercase;">${doc.direccion || '-'}</div>
+              <div style="width: 80px; flex-shrink: 0; font-weight: bold;">Dirección:</div>
+              <div style="flex: 1; text-transform: uppercase; word-break: break-word;">${doc.direccion || '-'}</div>
             </div>
             <div style="display: flex;">
-              <div style="width: 80px; font-weight: bold;">Correo:</div>
-              <div style="flex: 1; text-transform: uppercase;">${doc.correo || '-'}</div>
+              <div style="width: 80px; flex-shrink: 0; font-weight: bold;">Correo:</div>
+              <div style="flex: 1; text-transform: uppercase; word-break: break-all;">${doc.correo || '-'}</div>
             </div>
           </div>
           
           <!-- Tabla de Items -->
-          <table style="width: 100%; border-collapse: collapse; margin-bottom: 15px; font-size: 11px; table-layout: fixed;">
+          <div class="modal-invoice-table-wrap">
+          <table class="modal-invoice-table">
             <thead>
               <tr style="background-color: #0f4c5c; color: white;">
                 <th style="padding: 6px; border: 1px solid #7393a7; text-align: center; width: 10%;">Cant</th>
@@ -5352,7 +5369,7 @@ function openDocumentDetailModal(id, type) {
                 return `
                   <tr>
                     <td style="padding: 6px; border: 1px solid #7393a7; text-align: center;">${item.qty}</td>
-                    <td style="padding: 6px; border: 1px solid #7393a7; text-transform: uppercase;">${item.desc}</td>
+                    <td style="padding: 6px; border: 1px solid #7393a7; text-transform: uppercase; word-break: break-word;">${item.desc}</td>
                     <td style="padding: 6px; border: 1px solid #7393a7; text-align: right;">$ ${Math.round(item.unitPrice || 0).toLocaleString("es-CO")}</td>
                     <td style="padding: 6px; border: 1px solid #7393a7; text-align: right;">$ ${Math.round(item.discount || 0).toLocaleString("es-CO")}</td>
                     <td style="padding: 6px; border: 1px solid #7393a7; text-align: right; font-weight: bold;">$ ${Math.round(tot || 0).toLocaleString("es-CO")}</td>
@@ -5361,18 +5378,19 @@ function openDocumentDetailModal(id, type) {
               }).join("") : `<tr><td colspan="5" style="text-align: center; padding: 10px; color: #999;">Detalles de ítems no disponibles para este registro antiguo.</td></tr>`}
             </tbody>
           </table>
+          </div>
           
           <!-- Totales y Observaciones -->
-          <div style="display: flex; font-size: 11px; margin-bottom: 20px;">
-            <div style="flex: 1; padding-right: 15px;">
+          <div class="modal-invoice-bottom">
+            <div style="flex: 1; min-width: 0;">
               <div style="font-weight: bold; color: #0f766e; margin-bottom: 3px;">Observaciones</div>
-              <div style="white-space: pre-wrap; text-transform: uppercase; color: #555; font-size: 10px;">${doc.observaciones || doc.notes || 'NINGUNA'}</div>
+              <div style="white-space: pre-wrap; text-transform: uppercase; color: #555; font-size: 10px; word-break: break-word;">${doc.observaciones || doc.notes || 'NINGUNA'}</div>
             </div>
-            <div style="width: 200px;">
+            <div class="modal-invoice-totals">
               <table style="width: 100%; border-collapse: collapse;">
                 <tr>
                   <td style="padding: 3px; text-align: right; font-weight: bold;">TOTAL</td>
-                  <td style="padding: 3px; text-align: right; border: 1px solid #7393a7; background-color: #0f4c5c; color: white; width: 100px;">$ ${Math.round(subtotalCalc || 0).toLocaleString("es-CO")}</td>
+                  <td style="padding: 3px; text-align: right; border: 1px solid #7393a7; background-color: #0f4c5c; color: white; width: 105px;">$ ${Math.round(subtotalCalc || 0).toLocaleString("es-CO")}</td>
                 </tr>
                 <tr>
                   <td style="padding: 3px; text-align: right; font-weight: bold;">Descuento</td>
@@ -6655,6 +6673,8 @@ function openGarantiaDetailModal(id) {
   if (!gar) return;
 
   const modal = document.getElementById("modal-container");
+  const modalCard = modal ? modal.querySelector(".modal-card") : null;
+  if (modalCard) modalCard.classList.remove("modal-card-lg");
   const modalTitle = document.getElementById("modal-title");
   const modalContent = document.getElementById("modal-content");
 
@@ -6692,7 +6712,7 @@ function openGarantiaDetailModal(id) {
       <div class="modal-detail-item"><span class="label">Cliente</span><span class="value">${gar.clienteName || '-'}</span></div>
       <div class="modal-detail-item"><span class="label">Cédula</span><span class="value">${gar.clienteCedula || '-'}</span></div>
       <div class="modal-detail-item"><span class="label">Teléfono</span><span class="value">${gar.clienteTelefono || '-'}</span></div>
-      <div class="modal-detail-item" style="opacity: 0;"></div> <!-- Alineación -->
+      <div class="modal-detail-item modal-detail-spacer" style="opacity: 0;"></div> <!-- Alineación -->
       
       <div style="grid-column: span 2; margin-top: 8px;">
         <span class="label" style="font-size: 0.7rem; font-weight: 600; color: var(--text-muted); text-transform: uppercase;">Piezas con Novedad</span>
@@ -6989,6 +7009,8 @@ function openPedidoDetailModal(id) {
   if (!ped) return;
 
   const modal = document.getElementById("modal-container");
+  const modalCard = modal ? modal.querySelector(".modal-card") : null;
+  if (modalCard) modalCard.classList.remove("modal-card-lg");
   const modalTitle = document.getElementById("modal-title");
   const modalContent = document.getElementById("modal-content");
 
@@ -7541,6 +7563,10 @@ function applyFieldCoordinates(type) {
       }
     }
   });
+
+  if (typeof syncRotuloPreviewScale === "function") {
+    requestAnimationFrame(syncRotuloPreviewScale);
+  }
 }
 
 function alignFieldsWithTextItems(items, page_width, page_height, type) {
@@ -8116,13 +8142,19 @@ async function exportarRotuloPDF() {
       pdf.save(filename);
     } else {
       const container = document.getElementById("rotulo-pdf-container");
-      await html2pdf().from(container).set({
-        margin: 0,
-        filename: filename,
-        image: { type: 'jpeg', quality: 0.95 },
-        html2canvas: { scale: 1.5, useCORS: true, logging: false, allowTaint: false },
-        jsPDF: { unit: 'in', format: format, orientation: orientation }
-      }).save();
+      const prevTransform = container ? container.style.transform : "";
+      if (container) container.style.transform = "none";
+      try {
+        await html2pdf().from(container).set({
+          margin: 0,
+          filename: filename,
+          image: { type: 'jpeg', quality: 0.95 },
+          html2canvas: { scale: 1.5, useCORS: true, logging: false, allowTaint: false },
+          jsPDF: { unit: 'in', format: format, orientation: orientation }
+        }).save();
+      } finally {
+        if (container) container.style.transform = prevTransform;
+      }
     }
 
     State.rotulos.push(nuevoRotulo);
@@ -10416,7 +10448,7 @@ function syncCustomMultiSelect(selectEl) {
     menu = document.createElement("div");
     menu.id = `${selectId}-dropdown-menu`;
     menu.className = "custom-dropdown-menu hidden";
-    menu.style.cssText = "position: absolute; top: calc(100% + 4px); left: 0; width: 100%; min-width: 190px; background-color: var(--bg-secondary); color: var(--text-main); border: 1px solid var(--border-color); border-radius: var(--radius-md); padding: 12px; max-height: 250px; overflow-y: auto; z-index: 999; box-shadow: 0 10px 15px -3px rgba(0,0,0,0.1), 0 4px 6px -4px rgba(0,0,0,0.1);";
+    menu.style.cssText = "position: absolute; top: calc(100% + 4px); left: 0; width: 100%; min-width: min(190px, calc(100vw - 32px)); max-width: calc(100vw - 28px); background-color: var(--bg-secondary); color: var(--text-main); border: 1px solid var(--border-color); border-radius: var(--radius-md); padding: 12px; max-height: 250px; overflow-y: auto; z-index: 999; box-shadow: 0 10px 15px -3px rgba(0,0,0,0.1), 0 4px 6px -4px rgba(0,0,0,0.1);";
 
     wrapper.appendChild(btn);
     wrapper.appendChild(menu);
@@ -10427,7 +10459,14 @@ function syncCustomMultiSelect(selectEl) {
       const wasHidden = menu.classList.contains("hidden");
       document.querySelectorAll(".custom-dropdown-menu, #docs-pve-filter-menu").forEach(m => m.classList.add("hidden"));
       if (wasHidden) {
+        menu.style.left = "0";
+        menu.style.right = "auto";
         menu.classList.remove("hidden");
+        const rect = menu.getBoundingClientRect();
+        if (rect.right > window.innerWidth - 12) {
+          menu.style.left = "auto";
+          menu.style.right = "0";
+        }
       }
     };
 
@@ -10767,13 +10806,110 @@ let _sidebarAutoHideEnabled = localStorage.getItem("inv360_sidebar_autohide") !=
 function collapseSidebarIfAutoHide(delayMs = 220) {
   const appContainer = document.getElementById("app-container");
   const sidebar = document.getElementById("app-sidebar");
-  if (!appContainer || !sidebar || !_sidebarAutoHideEnabled) return;
+  const backdrop = document.getElementById("sidebar-backdrop");
+  if (!appContainer || !sidebar) return;
+  const isCompactViewport = window.innerWidth <= 1024;
+  if (!_sidebarAutoHideEnabled && !isCompactViewport) return;
   if (_sidebarHideTimer) clearTimeout(_sidebarHideTimer);
   _sidebarHideTimer = setTimeout(() => {
-    if (_sidebarAutoHideEnabled) {
+    if (_sidebarAutoHideEnabled || window.innerWidth <= 1024) {
       sidebar.classList.add("sidebar-collapsed");
+      if (backdrop) backdrop.classList.add("hidden");
     }
   }, delayMs);
+}
+
+function syncFacturaPreviewScale() {
+  const panel = document.getElementById("factura-preview-panel");
+  const viewport = document.getElementById("factura-preview-viewport");
+  const tpl = document.getElementById("factura-print-template");
+  if (!panel || !viewport || !tpl) return;
+
+  const mod = document.getElementById("module-facturacion");
+  if (mod && mod.classList.contains("hidden")) return;
+
+  const isStacked = window.innerWidth <= 1220;
+  let availableWidth = 520;
+  if (isStacked) {
+    const panelStyles = window.getComputedStyle(panel);
+    const padX = (parseFloat(panelStyles.paddingLeft) || 0) + (parseFloat(panelStyles.paddingRight) || 0);
+    const measured = panel.clientWidth - padX;
+    if (measured > 120) {
+      availableWidth = Math.min(520, measured);
+    }
+  }
+
+  const scale = Math.min(0.637, availableWidth / 816);
+  const scaledW = Math.round(816 * scale);
+  const scaledH = Math.round(1056 * scale);
+
+  viewport.style.width = `${scaledW}px`;
+  viewport.style.height = `${scaledH}px`;
+  tpl.style.transform = `scale(${scale.toFixed(4)})`;
+}
+
+function syncRotuloPreviewScale() {
+  const stage = document.getElementById("rotulo-preview-stage");
+  const scaler = document.getElementById("rotulo-visual-scaler");
+  const container = document.getElementById("rotulo-pdf-container");
+  if (!stage || !scaler || !container) return;
+
+  const mod = document.getElementById("module-rotulos");
+  if (mod && mod.classList.contains("hidden")) return;
+
+  const nativeW = parseFloat(container.style.width) || 550;
+  const nativeH = parseFloat(container.style.height) || 550;
+
+  const stageStyles = window.getComputedStyle(stage);
+  const padX = (parseFloat(stageStyles.paddingLeft) || 0) + (parseFloat(stageStyles.paddingRight) || 0);
+  const availableW = Math.max(200, stage.clientWidth - padX - 4);
+
+  const scale = availableW < nativeW ? (availableW / nativeW) : 1;
+  scaler.style.width = `${Math.round(nativeW * scale)}px`;
+  scaler.style.height = `${Math.round(nativeH * scale)}px`;
+  container.style.transformOrigin = "top left";
+  container.style.transform = scale < 0.999 ? `scale(${scale.toFixed(4)})` : "none";
+}
+
+function initResponsivePreviewScalers() {
+  if (window._inv360ResponsiveScalersBound) return;
+  window._inv360ResponsiveScalersBound = true;
+
+  const runScalers = () => {
+    syncFacturaPreviewScale();
+    syncRotuloPreviewScale();
+  };
+
+  window.addEventListener("resize", () => {
+    requestAnimationFrame(runScalers);
+  }, { passive: true });
+
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => {
+      requestAnimationFrame(runScalers);
+    });
+    const facPanel = document.getElementById("factura-preview-panel");
+    const rotStage = document.getElementById("rotulo-preview-stage");
+    if (facPanel) ro.observe(facPanel);
+    if (rotStage) ro.observe(rotStage);
+  }
+
+  // Soporte táctil para abrir/cerrar el widget de resumen en cabecera
+  const summaryWidget = document.getElementById("summary-widget");
+  if (summaryWidget && !summaryWidget.dataset.touchBound) {
+    summaryWidget.dataset.touchBound = "true";
+    summaryWidget.addEventListener("click", (e) => {
+      e.stopPropagation();
+      summaryWidget.classList.toggle("dropdown-open");
+    });
+    document.addEventListener("click", (e) => {
+      if (!summaryWidget.contains(e.target)) {
+        summaryWidget.classList.remove("dropdown-open");
+      }
+    });
+  }
+
+  requestAnimationFrame(runScalers);
 }
 
 function initAutoHideSidebar() {
@@ -10781,10 +10917,21 @@ function initAutoHideSidebar() {
   const sidebar = document.getElementById("app-sidebar");
   const edgeTrigger = document.getElementById("sidebar-edge-trigger");
   const pinBtn = document.getElementById("btn-toggle-sidebar-autohide");
+  const mobileMenuBtn = document.getElementById("btn-mobile-menu-toggle");
+  const backdrop = document.getElementById("sidebar-backdrop");
+  initResponsivePreviewScalers();
   if (!appContainer || !sidebar || sidebar.dataset.autohideBound === "true") return;
   sidebar.dataset.autohideBound = "true";
 
+  const syncBackdropState = () => {
+    if (!backdrop) return;
+    const isOpen = !sidebar.classList.contains("sidebar-collapsed");
+    const isCompact = window.innerWidth <= 1024;
+    backdrop.classList.toggle("hidden", !(isCompact && isOpen));
+  };
+
   const syncSidebarMode = (initialCollapse = false) => {
+    const isCompact = window.innerWidth <= 1024;
     appContainer.classList.toggle("sidebar-autohide", _sidebarAutoHideEnabled);
     if (pinBtn) {
       pinBtn.classList.toggle("active", _sidebarAutoHideEnabled);
@@ -10792,12 +10939,15 @@ function initAutoHideSidebar() {
         ? "Ocultación automática activa (clic para mantener fijo)"
         : "Menú fijo (clic para activar ocultación automática)";
     }
-    if (_sidebarAutoHideEnabled) {
+    if (isCompact) {
+      if (initialCollapse) sidebar.classList.add("sidebar-collapsed");
+    } else if (_sidebarAutoHideEnabled) {
       if (initialCollapse) sidebar.classList.add("sidebar-collapsed");
     } else {
       if (_sidebarHideTimer) clearTimeout(_sidebarHideTimer);
       sidebar.classList.remove("sidebar-collapsed");
     }
+    syncBackdropState();
   };
 
   const revealSidebar = () => {
@@ -10806,7 +10956,32 @@ function initAutoHideSidebar() {
       _sidebarHideTimer = null;
     }
     sidebar.classList.remove("sidebar-collapsed");
+    syncBackdropState();
   };
+
+  const hideSidebarImmediate = () => {
+    if (_sidebarHideTimer) {
+      clearTimeout(_sidebarHideTimer);
+      _sidebarHideTimer = null;
+    }
+    sidebar.classList.add("sidebar-collapsed");
+    syncBackdropState();
+  };
+
+  if (mobileMenuBtn) {
+    mobileMenuBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (sidebar.classList.contains("sidebar-collapsed")) {
+        revealSidebar();
+      } else {
+        hideSidebarImmediate();
+      }
+    });
+  }
+
+  if (backdrop) {
+    backdrop.addEventListener("click", hideSidebarImmediate);
+  }
 
   if (edgeTrigger) {
     edgeTrigger.addEventListener("mouseenter", revealSidebar);
@@ -10814,24 +10989,50 @@ function initAutoHideSidebar() {
     edgeTrigger.addEventListener("click", revealSidebar);
   }
 
-  sidebar.addEventListener("mouseenter", revealSidebar);
+  sidebar.addEventListener("mouseenter", () => {
+    if (window.innerWidth > 1024) revealSidebar();
+  });
   sidebar.addEventListener("mouseleave", (e) => {
-    if (!_sidebarAutoHideEnabled) return;
+    if (window.innerWidth <= 1024 || !_sidebarAutoHideEnabled) return;
     if (edgeTrigger && e.relatedTarget && edgeTrigger.contains(e.relatedTarget)) return;
     collapseSidebarIfAutoHide(240);
   });
 
-  // Respaldo global cuando el puntero toca los primeros 10px del borde izquierdo
+  // Respaldo global cuando el puntero toca los primeros 10px del borde izquierdo (escritorio)
   document.addEventListener("mousemove", (e) => {
-    if (!_sidebarAutoHideEnabled) return;
+    if (window.innerWidth <= 1024 || !_sidebarAutoHideEnabled) return;
     if (e.clientX <= 10 && sidebar.classList.contains("sidebar-collapsed")) {
       revealSidebar();
     }
   }, { passive: true });
 
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && window.innerWidth <= 1024 && !sidebar.classList.contains("sidebar-collapsed")) {
+      hideSidebarImmediate();
+    }
+  });
+
+  let _lastWasCompact = window.innerWidth <= 1024;
+  window.addEventListener("resize", () => {
+    const nowCompact = window.innerWidth <= 1024;
+    if (nowCompact !== _lastWasCompact) {
+      _lastWasCompact = nowCompact;
+      if (nowCompact) {
+        sidebar.classList.add("sidebar-collapsed");
+      } else if (!_sidebarAutoHideEnabled) {
+        sidebar.classList.remove("sidebar-collapsed");
+      }
+    }
+    syncBackdropState();
+  }, { passive: true });
+
   if (pinBtn) {
     pinBtn.addEventListener("click", (e) => {
       e.stopPropagation();
+      if (window.innerWidth <= 1024) {
+        hideSidebarImmediate();
+        return;
+      }
       _sidebarAutoHideEnabled = !_sidebarAutoHideEnabled;
       localStorage.setItem("inv360_sidebar_autohide", String(_sidebarAutoHideEnabled));
       syncSidebarMode(false);
