@@ -120,14 +120,29 @@ const State = {
         simulations: this.simulations,
         bajaRotacionDias: this.bajaRotacionDias || 30
       };
-      fetch('/api/sync-metadata', {
+      const sendMetadataSync = () => fetch('/api/sync-metadata', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
         body: JSON.stringify(metadataState)
-      }).then(res => {
+      });
+
+      sendMetadataSync().then(async res => {
         if (res.status === 401) {
-           State.activeUser = null;
-           if (typeof showLogin === 'function') showLogin();
+          try {
+            const meCheck = await fetch('/api/auth/me', { credentials: 'same-origin' });
+            if (meCheck.ok) {
+              await sendMetadataSync();
+              return;
+            }
+          } catch (e) {
+            return;
+          }
+          State.activeUser = null;
+          if (typeof showCustomAlert === 'function') {
+            showCustomAlert("⚠️ Tu sesión expiró por inactividad. Por favor inicia sesión nuevamente.", "warning");
+          }
+          if (typeof showLogin === 'function') showLogin();
         }
       }).catch(e => console.error("Error al sincronizar metadata:", e));
     }
@@ -371,7 +386,7 @@ function applyInitialStatePayload(data, triggerAppShow = true) {
 
 async function fetchInitialState(triggerAppShow = true) {
   try {
-    const res = await fetch('/api/init-state');
+    const res = await fetch('/api/init-state', { credentials: 'same-origin' });
     if (res.ok) {
       const data = await res.json();
       applyInitialStatePayload(data, triggerAppShow);
@@ -386,7 +401,7 @@ async function fetchInitialState(triggerAppShow = true) {
 
 async function checkAuthAndInit() {
   try {
-    const res = await fetch('/api/auth/me?include_state=1');
+    const res = await fetch('/api/auth/me?include_state=1', { credentials: 'same-origin' });
     if (res.ok) {
       const data = await res.json();
       State.activeUser = data.user;
@@ -618,6 +633,7 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
     const res = await fetch('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
       body: JSON.stringify({ email: loginInput, password: pass, include_state: true })
     });
     
@@ -8122,7 +8138,13 @@ function initRotulosModule() {
     if (btnTym) btnTym.addEventListener("click", () => setRotuloTypeUI("T&M"));
     if (btnMe) btnMe.addEventListener("click", () => setRotuloTypeUI("ME"));
     if (btnEnergia) btnEnergia.addEventListener("click", () => setRotuloTypeUI("Energía Solar"));
-    if (btnExportar) btnExportar.addEventListener("click", exportarRotuloPDF);
+    if (btnExportar) {
+      btnExportar.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        exportarRotuloPDF();
+      });
+    }
   }
 
   resetRotuloFormFields(false);
