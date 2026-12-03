@@ -13,6 +13,7 @@ urlpatterns = [
     path('auth/revoke-sessions', views.revoke_sessions_view, name='revoke_sessions'),
     path('auth/me', views.me_view, name='me'),
     path('init-state', views.init_state, name='init_state'),
+    path('photos-map', views.photos_map_view, name='photos_map'),
     path('sync-state', views.sync_state, name='sync_state'),
     path('sync-metadata', views.sync_metadata, name='sync_metadata'),
 

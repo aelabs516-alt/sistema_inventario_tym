@@ -2,7 +2,8 @@ import json
 import re
 from functools import wraps
 from urllib.parse import unquote
-from django.db import transaction
+from django.db import connection, transaction
+from django.db.models import Q
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
@@ -61,11 +62,52 @@ def require_auth(view_func):
     return _wrapped_view
 
 
+def _must_force_password_change(user_data: dict, raw_password: str = "") -> bool:
+    if not isinstance(user_data, dict):
+        return False
+    return bool(user_data.get('mustChangePassword') is True or raw_password == "2026TyM*" or user_data.get('password') == "2026TyM*")
+
+
+def _find_user_for_login(identity: str):
+    """
+    Busca un usuario por correo (PK) o username evitando escanear toda la tabla
+    con fotos Base64 cuando existen índices o JSONB en PostgreSQL.
+    """
+    user_record = (
+        AppUser.objects.exclude(id='SYSTEM_METADATA')
+        .only('id', 'data')
+        .filter(Q(id__iexact=identity) | Q(user_id__iexact=identity))
+        .first()
+    )
+    if user_record:
+        return user_record
+
+    try:
+        user_record = (
+            AppUser.objects.exclude(id='SYSTEM_METADATA')
+            .only('id', 'data')
+            .filter(data__username__iexact=identity)
+            .first()
+        )
+        if user_record:
+            return user_record
+    except Exception:
+        pass
+
+    for u in AppUser.objects.exclude(id='SYSTEM_METADATA').only('id', 'data'):
+        d = u.data
+        if isinstance(d, dict):
+            if d.get('email', '').lower() == identity or d.get('username', '').lower() == identity:
+                return u
+    return None
+
+
 @csrf_exempt
 @require_http_methods(["POST"])
 def login_view(request):
     try:
         raw_body = json.loads(request.body)
+        include_state = bool(isinstance(raw_body, dict) and raw_body.get('include_state'))
         credentials = parse_login_payload(raw_body)
         email = credentials['email']
         password = credentials['password']
@@ -85,29 +127,18 @@ def login_view(request):
                 user_obj = AppUser.objects.create(id='admin@inventario.com', data=default_admin)
             # Rotación obligatoria de session_id (Anti-Session Fixation)
             register_authenticated_session(request, 'admin@inventario.com')
-            return JsonResponse({'success': True, 'user': user_obj.data})
+            payload = {'success': True, 'user': user_obj.data}
+            if include_state and not _must_force_password_change(user_obj.data, password):
+                payload['state'] = build_lightweight_init_state(active_email='admin@inventario.com')
+            return JsonResponse(payload)
 
-        # Búsqueda indexada por ID (PK B-Tree) o por columna indexada user_id
-        user_record = (
-            AppUser.objects.only('id', 'data')
-            .filter(id__iexact=email)
-            .first()
-        )
-        if not user_record:
-            # Fallback sin N+1 trayendo únicamente id y data en un solo query
-            users = AppUser.objects.exclude(id='SYSTEM_METADATA').only('id', 'data')
-            for u in users:
-                d = u.data
-                if isinstance(d, dict):
-                    if d.get('email', '').lower() == email or d.get('username', '').lower() == email:
-                        if d.get('password') == password:
-                            register_authenticated_session(request, u.id)
-                            return JsonResponse({'success': True, 'user': d})
-            return JsonResponse({'error': 'Credenciales inválidas'}, status=401)
-
-        if isinstance(user_record.data, dict) and user_record.data.get('password') == password:
+        user_record = _find_user_for_login(email)
+        if user_record and isinstance(user_record.data, dict) and user_record.data.get('password') == password:
             register_authenticated_session(request, user_record.id)
-            return JsonResponse({'success': True, 'user': user_record.data})
+            payload = {'success': True, 'user': user_record.data}
+            if include_state and not _must_force_password_change(user_record.data, password):
+                payload['state'] = build_lightweight_init_state(active_email=user_record.id)
+            return JsonResponse(payload)
 
         return JsonResponse({'error': 'Credenciales inválidas'}, status=401)
     except ValueError as ve:
@@ -257,23 +288,135 @@ def me_view(request):
         return JsonResponse({'error': 'No session'}, status=401)
     user = AppUser.objects.only('id', 'data').filter(id=email).first()
     if user:
-        return JsonResponse({'user': user.data})
+        payload = {'user': user.data}
+        if request.GET.get('include_state') == '1' and not _must_force_password_change(user.data):
+            payload['state'] = build_lightweight_init_state(active_email=email)
+        return JsonResponse(payload)
     return JsonResponse({'error': 'User not found'}, status=404)
 
 
-@require_http_methods(["GET"])
-@never_cache
-@require_auth
-def init_state(request):
-    try:
-        state = {}
+def _decode_json_col(val):
+    if isinstance(val, (str, bytes)):
+        try:
+            return json.loads(val)
+        except Exception:
+            return val
+    return val
+
+
+def build_lightweight_init_state(active_email: str = "") -> dict:
+    """
+    Construye el estado inicial completo en formato ultraligero:
+    - En PostgreSQL ejecuta 1 sola consulta UNION ALL y reemplaza blobs Base64
+      pesados por '__LAZY_IMAGE__' directamente en el motor SQL antes de viajar por red.
+    - En SQLite / fallback aplica el mismo recorte ligero sobre ORM.
+    """
+    active_norm = (active_email or "").strip().lower()
+    state = {k: [] for k in MODEL_MAPPING.keys()}
+    meta_dict = None
+
+    used_pg_fast_path = False
+    if connection.vendor == 'postgresql':
+        sql = """
+            SELECT 'users' AS k, id,
+              CASE
+                WHEN id = 'SYSTEM_METADATA' THEN data
+                WHEN lower(id) != %s AND jsonb_typeof(data) = 'object' AND length(data->>'photo') > 250
+                  THEN jsonb_set(data, '{photo}', '"__LAZY_IMAGE__"'::jsonb)
+                ELSE data
+              END AS payload
+            FROM app_users
+            UNION ALL
+            SELECT 'products', id,
+              CASE
+                WHEN jsonb_typeof(data) = 'object' AND length(data->>'photo') > 250
+                  THEN jsonb_set(data, '{photo}', '"__LAZY_IMAGE__"'::jsonb)
+                ELSE data
+              END
+            FROM products
+            UNION ALL
+            SELECT 'warehouses', id, data FROM warehouses
+            UNION ALL
+            SELECT 'pve', id, data FROM pves
+            UNION ALL
+            SELECT 'carriers', id, data FROM carriers
+            UNION ALL
+            SELECT 'sellers', id, data FROM sellers
+            UNION ALL
+            SELECT 'ingresos', id, data FROM ingresos
+            UNION ALL
+            SELECT 'salidas', id,
+              CASE
+                WHEN jsonb_typeof(data) = 'object' AND length(data->>'carrierGuide') > 200
+                  THEN jsonb_set(data, '{carrierGuide}', '"__LAZY_IMAGE__"'::jsonb)
+                ELSE data
+              END
+            FROM salidas
+            UNION ALL
+            SELECT 'traslados', id, data FROM traslados
+            UNION ALL
+            SELECT 'reservas', id,
+              CASE
+                WHEN jsonb_typeof(data) = 'object' AND length(data->>'receipt') > 200
+                  THEN jsonb_set(data, '{receipt}', '"__LAZY_IMAGE__"'::jsonb)
+                ELSE data
+              END
+            FROM reservas
+            UNION ALL
+            SELECT 'facturacion', id, data FROM facturas
+            UNION ALL
+            SELECT 'garantias', id,
+              CASE
+                WHEN jsonb_typeof(data) = 'object'
+                     AND jsonb_typeof(data->'evidence') = 'object'
+                     AND length(data->'evidence'->>'data') > 200
+                  THEN jsonb_set(data, '{evidence,data}', '"__LAZY_IMAGE__"'::jsonb)
+                ELSE data
+              END
+            FROM garantias
+        """
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(sql, [active_norm])
+                for k, row_id, raw_payload in cursor.fetchall():
+                    decoded = _decode_json_col(raw_payload)
+                    if k == 'users' and row_id == 'SYSTEM_METADATA':
+                        if isinstance(decoded, dict):
+                            meta_dict = decoded
+                    elif k in state:
+                        state[k].append(decoded)
+            used_pg_fast_path = True
+        except Exception:
+            state = {k: [] for k in MODEL_MAPPING.keys()}
+            meta_dict = None
+            used_pg_fast_path = False
+
+    if not used_pg_fast_path:
         for state_key, model_class in MODEL_MAPPING.items():
             if model_class == AppUser:
-                records = list(
-                    model_class.objects.exclude(id='SYSTEM_METADATA')
-                    .only('data')
-                    .values_list('data', flat=True)
-                )
+                records = []
+                for uid, r in model_class.objects.only('id', 'data').values_list('id', 'data'):
+                    if uid == 'SYSTEM_METADATA':
+                        if isinstance(r, dict):
+                            meta_dict = r
+                        continue
+                    if isinstance(r, dict) and str(uid or '').lower() != active_norm and r.get('photo') and len(str(r['photo'])) > 250:
+                        r_copy = dict(r)
+                        r_copy['photo'] = '__LAZY_IMAGE__'
+                        records.append(r_copy)
+                    else:
+                        records.append(r)
+                state[state_key] = records
+            elif state_key == 'products':
+                records = []
+                for r in model_class.objects.only('data').values_list('data', flat=True).iterator(chunk_size=500):
+                    if isinstance(r, dict) and r.get('photo') and len(str(r['photo'])) > 250:
+                        r_copy = dict(r)
+                        r_copy['photo'] = '__LAZY_IMAGE__'
+                        records.append(r_copy)
+                    else:
+                        records.append(r)
+                state[state_key] = records
             elif state_key in ('salidas', 'reservas', 'garantias'):
                 raw_records = model_class.objects.only('data').values_list('data', flat=True).iterator(chunk_size=500)
                 records = []
@@ -289,27 +432,78 @@ def init_state(request):
                         records.append(r_copy)
                     else:
                         records.append(r)
+                state[state_key] = records
             else:
-                records = list(model_class.objects.only('data').values_list('data', flat=True))
-            state[state_key] = records
+                state[state_key] = list(model_class.objects.only('data').values_list('data', flat=True))
 
-        meta_record = AppUser.objects.only('data').filter(id='SYSTEM_METADATA').first()
-        if meta_record and isinstance(meta_record.data, dict):
-            for extra_key, extra_value in meta_record.data.items():
-                if extra_key != 'activeUser':
-                    state[extra_key] = extra_value
+    if meta_dict and isinstance(meta_dict, dict):
+        for extra_key, extra_value in meta_dict.items():
+            if extra_key != 'activeUser':
+                state[extra_key] = extra_value
+    else:
+        state['backup'] = {"frequency": "Mensual", "time": "02:00", "emails": ""}
+        state['backupsLog'] = []
+        state['pedidosAccesorios'] = []
+        state['rotulos'] = []
+        state['simulations'] = []
+        state['bajaRotacionDias'] = 30
+
+    if 'bajaRotacionDias' not in state or not state['bajaRotacionDias']:
+        state['bajaRotacionDias'] = 30
+
+    return state
+
+
+@require_http_methods(["GET"])
+@never_cache
+@require_auth
+def init_state(request):
+    try:
+        active_email = request.session.get('active_user_email') or ''
+        return JsonResponse(build_lightweight_init_state(active_email=active_email))
+    except Exception as e:
+        return JsonResponse({'error': str(e)}, status=500)
+
+
+@require_http_methods(["GET"])
+@require_auth
+def photos_map_view(request):
+    """
+    Devuelve en segundo plano únicamente las miniaturas/fotos Base64 de productos y usuarios
+    para no bloquear el inicio de sesión.
+    """
+    try:
+        prod_photos = {}
+        user_photos = {}
+
+        if connection.vendor == 'postgresql':
+            sql = """
+                SELECT 'p', COALESCE(NULLIF(data->>'sku', ''), id), data->>'photo'
+                FROM products
+                WHERE jsonb_typeof(data) = 'object' AND length(data->>'photo') > 0
+                UNION ALL
+                SELECT 'u', COALESCE(NULLIF(data->>'email', ''), id), data->>'photo'
+                FROM app_users
+                WHERE id != 'SYSTEM_METADATA' AND jsonb_typeof(data) = 'object' AND length(data->>'photo') > 0
+            """
+            with connection.cursor() as cursor:
+                cursor.execute(sql)
+                for kind, rec_id, photo_val in cursor.fetchall():
+                    if not photo_val:
+                        continue
+                    if kind == 'p':
+                        prod_photos[str(rec_id)] = photo_val
+                    else:
+                        user_photos[str(rec_id)] = photo_val
         else:
-            state['backup'] = {"frequency": "Mensual", "time": "02:00", "emails": ""}
-            state['backupsLog'] = []
-            state['pedidosAccesorios'] = []
-            state['rotulos'] = []
-            state['simulations'] = []
-            state['bajaRotacionDias'] = 30
+            for rec_id, d in Product.objects.only('id', 'data').values_list('id', 'data'):
+                if isinstance(d, dict) and d.get('photo'):
+                    prod_photos[str(d.get('sku') or rec_id)] = d['photo']
+            for rec_id, d in AppUser.objects.exclude(id='SYSTEM_METADATA').only('id', 'data').values_list('id', 'data'):
+                if isinstance(d, dict) and d.get('photo'):
+                    user_photos[str(d.get('email') or rec_id)] = d['photo']
 
-        if 'bajaRotacionDias' not in state or not state['bajaRotacionDias']:
-            state['bajaRotacionDias'] = 30
-
-        return JsonResponse(state)
+        return JsonResponse({'products': prod_photos, 'users': user_photos})
     except Exception as e:
         return JsonResponse({'error': str(e)}, status=500)
 
@@ -380,7 +574,9 @@ def update_product_consistent_view(request):
             old_barcode = str(old_data.get('barcode') or '').strip()
             old_name = str(old_data.get('name') or '').strip()
 
-            # Preservar atributos complementarios (ej. precio/garantía de Información Productos)
+            # Preservar atributos complementarios (ej. precio/garantía de Información Productos y foto diferida)
+            if prod_data.get('photo') == '__LAZY_IMAGE__':
+                prod_data['photo'] = old_data.get('photo', '')
             merged_prod = dict(old_data)
             merged_prod.update(prod_data)
 
@@ -585,9 +781,11 @@ def api_resource(request, resource_name, resource_id=None):
 
             existing_obj = model_class.objects.only('id', 'data').filter(id=resource_id).first()
 
-            if isinstance(data, dict) and resource_name in ('salidas', 'reservas', 'garantias'):
+            if isinstance(data, dict) and resource_name in ('products', 'users', 'salidas', 'reservas', 'garantias'):
                 if existing_obj and isinstance(existing_obj.data, dict):
-                    if resource_name == 'salidas' and data.get('carrierGuide') == '__LAZY_IMAGE__':
+                    if resource_name in ('products', 'users') and data.get('photo') == '__LAZY_IMAGE__':
+                        data['photo'] = existing_obj.data.get('photo', '')
+                    elif resource_name == 'salidas' and data.get('carrierGuide') == '__LAZY_IMAGE__':
                         data['carrierGuide'] = existing_obj.data.get('carrierGuide', '')
                     elif resource_name == 'reservas' and data.get('receipt') == '__LAZY_IMAGE__':
                         data['receipt'] = existing_obj.data.get('receipt', '')

@@ -211,30 +211,170 @@ const State = {
 };
 
 let previousStateSnapshot = null;
+let _photosHydrationInFlight = false;
+let _photosHydrationTimer = null;
+
+function hasRenderablePhoto(val) {
+  return Boolean(val && typeof val === "string" && val !== "__LAZY_IMAGE__");
+}
+
+function cloneStateCollection(val) {
+  const safeVal = val || [];
+  if (typeof structuredClone === "function") {
+    try {
+      return structuredClone(safeVal);
+    } catch (e) {}
+  }
+  return JSON.parse(JSON.stringify(safeVal));
+}
+
+async function hydrateLazyPhotosInBackground() {
+  if (_photosHydrationInFlight || !State.activeUser) return;
+  const needsProductPhotos = Array.isArray(State.products) && State.products.some(p => p && p.photo === "__LAZY_IMAGE__");
+  const needsUserPhotos = (Array.isArray(State.users) && State.users.some(u => u && u.photo === "__LAZY_IMAGE__")) ||
+    (State.activeUser && State.activeUser.photo === "__LAZY_IMAGE__");
+  if (!needsProductPhotos && !needsUserPhotos) return;
+
+  _photosHydrationInFlight = true;
+  try {
+    const res = await fetch('/api/photos-map');
+    if (!res.ok) return;
+    const mapData = await res.json();
+    const prodPhotos = (mapData && mapData.products) || {};
+    const userPhotos = (mapData && mapData.users) || {};
+
+    const prodPhotosLower = Object.create(null);
+    Object.keys(prodPhotos).forEach(k => {
+      prodPhotosLower[String(k).toLowerCase()] = prodPhotos[k];
+    });
+
+    const userPhotosLower = Object.create(null);
+    Object.keys(userPhotos).forEach(k => {
+      userPhotosLower[String(k).toLowerCase()] = userPhotos[k];
+    });
+
+    let updatedProducts = false;
+    (State.products || []).forEach(p => {
+      if (!p || !p.sku) return;
+      const fullPhoto = prodPhotos[p.sku] || prodPhotosLower[String(p.sku).toLowerCase()];
+      if (fullPhoto && p.photo === "__LAZY_IMAGE__") {
+        p.photo = fullPhoto;
+        updatedProducts = true;
+      }
+    });
+
+    if (updatedProducts && previousStateSnapshot && Array.isArray(previousStateSnapshot.products)) {
+      previousStateSnapshot.products.forEach(sp => {
+        if (!sp || !sp.sku) return;
+        const fullPhoto = prodPhotos[sp.sku] || prodPhotosLower[String(sp.sku).toLowerCase()];
+        if (fullPhoto && sp.photo === "__LAZY_IMAGE__") {
+          sp.photo = fullPhoto;
+        }
+      });
+    }
+
+    let updatedUsers = false;
+    (State.users || []).forEach(u => {
+      if (!u || !u.email) return;
+      const fullPhoto = userPhotos[u.email] || userPhotosLower[String(u.email).toLowerCase()];
+      if (fullPhoto && u.photo === "__LAZY_IMAGE__") {
+        u.photo = fullPhoto;
+        updatedUsers = true;
+      }
+    });
+
+    if (updatedUsers && previousStateSnapshot && Array.isArray(previousStateSnapshot.users)) {
+      previousStateSnapshot.users.forEach(su => {
+        if (!su || !su.email) return;
+        const fullPhoto = userPhotos[su.email] || userPhotosLower[String(su.email).toLowerCase()];
+        if (fullPhoto && su.photo === "__LAZY_IMAGE__") {
+          su.photo = fullPhoto;
+        }
+      });
+    }
+
+    if (State.activeUser && State.activeUser.email) {
+      const activePhoto = userPhotos[State.activeUser.email] || userPhotosLower[String(State.activeUser.email).toLowerCase()];
+      if (activePhoto && State.activeUser.photo === "__LAZY_IMAGE__") {
+        State.activeUser.photo = activePhoto;
+        const avatarEl = document.getElementById("user-avatar");
+        if (avatarEl) avatarEl.src = activePhoto;
+      }
+    }
+
+    // Refrescar únicamente si el usuario tiene abierta en pantalla una tabla con miniaturas
+    if (updatedProducts) {
+      const creacionMod = document.getElementById("module-creacion");
+      const tabProd = document.getElementById("tab-productos");
+      if (creacionMod && !creacionMod.classList.contains("hidden") && tabProd && tabProd.classList.contains("active")) {
+        renderProductsList(document.getElementById("search-products-list")?.value.trim() || "");
+      }
+      const stockMod = document.getElementById("module-stock");
+      if (stockMod && !stockMod.classList.contains("hidden")) {
+        renderStockProjectionsTable();
+      }
+      const stockBasicMod = document.getElementById("module-stock-basic");
+      if (stockBasicMod && !stockBasicMod.classList.contains("hidden")) {
+        renderStockBasicTable();
+      }
+      const brMod = document.getElementById("module-baja-rotacion");
+      if (brMod && !brMod.classList.contains("hidden")) {
+        renderBajaRotacionTable();
+      }
+    }
+
+    if (updatedUsers) {
+      const creacionMod = document.getElementById("module-creacion");
+      const tabUsers = document.getElementById("tab-usuarios");
+      if (creacionMod && !creacionMod.classList.contains("hidden") && tabUsers && tabUsers.classList.contains("active")) {
+        renderUsersList();
+      }
+    }
+  } catch (err) {
+    console.warn("Hidratación diferida de fotos omitida:", err);
+  } finally {
+    _photosHydrationInFlight = false;
+  }
+}
+
+function scheduleLazyPhotosHydration() {
+  if (_photosHydrationTimer) clearTimeout(_photosHydrationTimer);
+  _photosHydrationTimer = setTimeout(() => {
+    _photosHydrationTimer = null;
+    hydrateLazyPhotosInBackground();
+  }, 200);
+}
+
+function applyInitialStatePayload(data, triggerAppShow = true) {
+  if (!data || typeof data !== "object") return;
+  Object.assign(State, data);
+  if (!Array.isArray(State.pve) || State.pve.length === 0) {
+    State.pve = [...DEFAULT_PVE];
+  }
+  if (!State.bajaRotacionDias || isNaN(parseInt(State.bajaRotacionDias, 10))) {
+    State.bajaRotacionDias = 30;
+  }
+  invalidateInventoryCache();
+
+  const snapshotObj = {};
+  ['users', 'products', 'warehouses', 'pve', 'carriers', 'sellers', 'ingresos', 'salidas', 'traslados', 'reservas', 'facturacion', 'garantias'].forEach(k => {
+    snapshotObj[k] = cloneStateCollection(State[k]);
+  });
+  previousStateSnapshot = snapshotObj;
+
+  if (triggerAppShow && State.activeUser) {
+    if (typeof showApp === 'function') showApp();
+  }
+
+  scheduleLazyPhotosHydration();
+}
 
 async function fetchInitialState(triggerAppShow = true) {
   try {
     const res = await fetch('/api/init-state');
     if (res.ok) {
       const data = await res.json();
-      Object.assign(State, data);
-      if (!Array.isArray(State.pve) || State.pve.length === 0) {
-        State.pve = [...DEFAULT_PVE];
-      }
-      if (!State.bajaRotacionDias || isNaN(parseInt(State.bajaRotacionDias, 10))) {
-        State.bajaRotacionDias = 30;
-      }
-      invalidateInventoryCache();
-      
-      const snapshotObj = {};
-      ['users', 'products', 'warehouses', 'pve', 'carriers', 'sellers', 'ingresos', 'salidas', 'traslados', 'reservas', 'facturacion', 'garantias'].forEach(k => {
-        snapshotObj[k] = JSON.parse(JSON.stringify(State[k] || []));
-      });
-      previousStateSnapshot = snapshotObj;
-      
-      if (triggerAppShow && State.activeUser) {
-        if (typeof showApp === 'function') showApp();
-      }
+      applyInitialStatePayload(data, triggerAppShow);
     } else if (res.status === 401) {
       State.activeUser = null;
       if (typeof showLogin === 'function') showLogin();
@@ -246,7 +386,7 @@ async function fetchInitialState(triggerAppShow = true) {
 
 async function checkAuthAndInit() {
   try {
-    const res = await fetch('/api/auth/me');
+    const res = await fetch('/api/auth/me?include_state=1');
     if (res.ok) {
       const data = await res.json();
       State.activeUser = data.user;
@@ -261,7 +401,11 @@ async function checkAuthAndInit() {
         }
         return;
       }
-      await fetchInitialState(true);
+      if (data.state) {
+        applyInitialStatePayload(data.state, true);
+      } else {
+        await fetchInitialState(true);
+      }
     } else {
       State.activeUser = null;
       if (typeof showLogin === 'function') showLogin();
@@ -474,7 +618,7 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
     const res = await fetch('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: loginInput, password: pass })
+      body: JSON.stringify({ email: loginInput, password: pass, include_state: true })
     });
     
     if (res.ok) {
@@ -493,7 +637,11 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
         return;
       }
 
-      await fetchInitialState(true);
+      if (data.state) {
+        applyInitialStatePayload(data.state, true);
+      } else {
+        await fetchInitialState(true);
+      }
     } else {
       const errorBlock = document.getElementById("login-error");
       errorBlock.classList.remove("hidden");
@@ -522,7 +670,13 @@ function showLogin() {
   document.getElementById("app-container").classList.add("hidden");
 }
 
+let _clocksIntervalId = null;
+let _appCoreInitialized = false;
+let _initialAppRendered = false;
+let _deferredIconsHydrated = false;
+
 function showApp() {
+  _initialAppRendered = true;
   document.getElementById("login-container").classList.add("hidden");
   document.getElementById("app-container").classList.remove("hidden");
 
@@ -531,28 +685,35 @@ function showApp() {
   document.getElementById("user-display-role").textContent = State.activeUser.role;
   const avatarEl = document.getElementById("user-avatar");
   if (avatarEl) {
-    avatarEl.src = State.activeUser.photo || "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?q=80&w=256&auto=format&fit=crop";
+    avatarEl.src = hasRenderablePhoto(State.activeUser.photo)
+      ? State.activeUser.photo
+      : "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?q=80&w=256&auto=format&fit=crop";
   }
 
   // Filtrar visibilidad del menú por rol
   applyRolePermissions();
 
-  // Actualizar dashboard inicial
+  // Actualizar widgets de cabecera sin renderizar dos veces el Dashboard
   updateSummaryWidget();
-  initDashboardFilters();
   initDocsPveFilter();
-  renderDashboardCharts();
-  
-  // Iniciar timer de relojes
-  updateClocks();
-  setInterval(updateClocks, 1000);
-  
-  // Registrar listeners de navegación y menú lateral auto-ocultable
-  initNavigation();
-  initAutoHideSidebar();
-  initModules();
 
-  // Establecer página principal
+  // Iniciar timer de relojes una sola vez
+  updateClocks();
+  if (!_clocksIntervalId) {
+    _clocksIntervalId = setInterval(updateClocks, 1000);
+  }
+
+  // Registrar listeners de navegación, menú lateral y módulos una sola vez
+  if (!_appCoreInitialized) {
+    initNavigation();
+    initAutoHideSidebar();
+    initModules();
+    refreshIconsIn(document.getElementById("app-sidebar"));
+    refreshIconsIn(document.querySelector(".main-header"));
+    _appCoreInitialized = true;
+  }
+
+  // Establecer página principal (onModuleOpen renderiza el módulo activo una única vez)
   const role = State.activeUser.role;
   if (role !== "Administrador") {
     const ventasNav = document.querySelector(".sidebar-nav .nav-item[data-target='module-salida']");
@@ -565,6 +726,14 @@ function showApp() {
   } else {
     const dashboardNav = document.querySelector(".sidebar-nav .nav-item[data-target='module-dashboard']");
     if (dashboardNav) dashboardNav.click();
+  }
+
+  if (!_deferredIconsHydrated) {
+    _deferredIconsHydrated = true;
+    const scheduleIdle = window.requestIdleCallback || ((cb) => setTimeout(cb, 350));
+    scheduleIdle(() => {
+      if (typeof lucide !== "undefined") lucide.createIcons();
+    });
   }
 }
 
@@ -1484,7 +1653,9 @@ function initModules() {
       document.getElementById("user-display-role").textContent = State.activeUser.role;
       const avatarEl = document.getElementById("user-avatar");
       if (avatarEl) {
-        avatarEl.src = State.activeUser.photo || "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?q=80&w=256&auto=format&fit=crop";
+        avatarEl.src = hasRenderablePhoto(State.activeUser.photo)
+          ? State.activeUser.photo
+          : "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?q=80&w=256&auto=format&fit=crop";
       }
     }
     lucide.createIcons();
@@ -1579,7 +1750,7 @@ function renderProductsList(searchQuery = "") {
     const tr = document.createElement("tr");
     const cbm = calculateProductCBM(p.height, p.width, p.length, p.boxQty);
     const weightVal = parseFloat(p.weight) || 0;
-    const photoImg = p.photo ? `<img src="${p.photo}" loading="lazy" decoding="async" class="table-img-thumb" style="width: 40px; height: 40px; object-fit: cover; border-radius: 4px;">` : `<span class="text-muted font-sm">Sin Foto</span>`;
+    const photoImg = hasRenderablePhoto(p.photo) ? `<img src="${p.photo}" loading="lazy" decoding="async" class="table-img-thumb" style="width: 40px; height: 40px; object-fit: cover; border-radius: 4px;">` : `<span class="text-muted font-sm">Sin Foto</span>`;
 
     tr.innerHTML = `
       <td>${photoImg}</td>
@@ -1610,8 +1781,19 @@ function renderProductsList(searchQuery = "") {
       const sku = this.getAttribute("data-sku");
       const p = State.products.find(prod => prod.sku === sku);
       if (p) {
+        if (p.photo === "__LAZY_IMAGE__" && p.sku) {
+          try {
+            const r = await fetch(`/api/products/${encodeURIComponent(p.sku)}`);
+            if (r.ok) {
+              const fullProd = await r.json();
+              if (fullProd && typeof fullProd.photo === "string") {
+                p.photo = fullProd.photo;
+              }
+            }
+          } catch (e) {}
+        }
         editingProductSku = p.sku; // Registrar que estamos editando
-        productPhotoBase64 = p.photo || "";
+        productPhotoBase64 = hasRenderablePhoto(p.photo) ? p.photo : (p.photo === "__LAZY_IMAGE__" ? "__LAZY_IMAGE__" : "");
         document.getElementById("prod-sku").value = p.sku;
         document.getElementById("prod-barcode").value = p.barcode;
         document.getElementById("prod-name").value = p.name;
@@ -1622,7 +1804,7 @@ function renderProductsList(searchQuery = "") {
         document.getElementById("prod-box-qty").value = p.boxQty;
         const weightInput = document.getElementById("prod-weight");
         if (weightInput) weightInput.value = p.weight !== undefined ? p.weight : "";
-        if (p.photo) {
+        if (hasRenderablePhoto(p.photo)) {
           document.getElementById("prod-photo-preview").innerHTML = `<img src="${p.photo}" alt="Photo">`;
           document.getElementById("btn-delete-photo").classList.remove("hidden");
         } else {
@@ -1841,7 +2023,7 @@ function renderUsersList() {
   tbody.innerHTML = "";
   State.users.forEach(u => {
     const tr = document.createElement("tr");
-    const photoImg = u.photo ? `<img src="${u.photo}" class="table-img-thumb" style="width: 40px; height: 40px; object-fit: cover; border-radius: 50%;">` : `<span class="text-muted font-sm">Sin Foto</span>`;
+    const photoImg = hasRenderablePhoto(u.photo) ? `<img src="${u.photo}" class="table-img-thumb" style="width: 40px; height: 40px; object-fit: cover; border-radius: 50%;">` : `<span class="text-muted font-sm">Sin Foto</span>`;
     tr.innerHTML = `
       <td>${photoImg}</td>
       <td>${u.username || '-'}</td>
@@ -1861,6 +2043,17 @@ function renderUsersList() {
       const email = this.getAttribute("data-email");
       const u = State.users.find(user => user.email === email);
       if (u) {
+        if (u.photo === "__LAZY_IMAGE__" && u.email) {
+          try {
+            const r = await fetch(`/api/users/${encodeURIComponent(u.email)}`);
+            if (r.ok) {
+              const fullUser = await r.json();
+              if (fullUser && typeof fullUser.photo === "string") {
+                u.photo = fullUser.photo;
+              }
+            }
+          } catch (e) {}
+        }
         document.getElementById("user-edit-email").value = u.email;
         document.getElementById("user-email").value = u.email;
         document.getElementById("user-username").value = u.username || "";
@@ -1869,10 +2062,10 @@ function renderUsersList() {
         const roleSelect = document.getElementById("user-role");
         roleSelect.value = u.role;
         
-        userPhotoBase64 = u.photo || "";
+        userPhotoBase64 = hasRenderablePhoto(u.photo) ? u.photo : (u.photo === "__LAZY_IMAGE__" ? "__LAZY_IMAGE__" : "");
         const uPhotoPreview = document.getElementById("user-photo-preview");
         const btnDeleteUPhoto = document.getElementById("btn-delete-user-photo");
-        if (userPhotoBase64) {
+        if (hasRenderablePhoto(userPhotoBase64)) {
           uPhotoPreview.innerHTML = `<img src="${userPhotoBase64}" alt="Photo">`;
           btnDeleteUPhoto.classList.remove("hidden");
         } else {
@@ -3461,7 +3654,7 @@ function renderStockBasicTable() {
 
     const tr = document.createElement("tr");
     tr.innerHTML = `
-      <td>${p.photo ? `<img src="${p.photo}" loading="lazy" decoding="async" class="stock-item-img" style="width:40px; height:40px; object-fit:cover; border-radius:4px;" alt="${p.name}">` : '<div style="width:40px; height:40px; background:#f1f5f9; border-radius:4px; display:flex; align-items:center; justify-content:center; color:#94a3b8;"><i data-lucide="image" style="width:20px; height:20px;"></i></div>'}</td>
+      <td>${hasRenderablePhoto(p.photo) ? `<img src="${p.photo}" loading="lazy" decoding="async" class="stock-item-img" style="width:40px; height:40px; object-fit:cover; border-radius:4px;" alt="${p.name}">` : '<div style="width:40px; height:40px; background:#f1f5f9; border-radius:4px; display:flex; align-items:center; justify-content:center; color:#94a3b8;"><i data-lucide="image" style="width:20px; height:20px;"></i></div>'}</td>
       <td class="font-bold">${p.name}<br><small class="text-slate-500">${p.sku}</small></td>
       <td><span class="badge badge-secondary">${p.category}</span></td>
       <td>${isConsolidated ? "GLOBAL" : warehousesToList.join(", ")}</td>
@@ -3766,7 +3959,7 @@ function renderStockProjectionsTable() {
       suggestQty = Math.ceil(avgDailySales * 120);
     }
 
-    const photoImg = p.photo
+    const photoImg = hasRenderablePhoto(p.photo)
       ? `<img src="${p.photo}" loading="lazy" decoding="async" class="table-img-thumb" style="width: 35px; height: 35px; object-fit: cover; border-radius: 4px;">`
       : `<span class="text-muted font-sm">-</span>`;
 
@@ -3884,7 +4077,11 @@ function initDashboardFilters() {
   };
 
   updateDashboardProductFilterOptions();
-  if (typeof syncAllCustomMultiSelects === "function") syncAllCustomMultiSelects();
+  if (typeof syncCustomMultiSelect === "function") {
+    document.querySelectorAll("#module-dashboard select.custom-select-multi").forEach(sel => {
+      syncCustomMultiSelect(sel);
+    });
+  }
 }
 
 function updateDashboardProductFilterOptions() {
@@ -3943,6 +4140,14 @@ document.getElementById("btn-clear-db-filters").onclick = function() {
 };
 
 function filterDocuments(docList) {
+  if (
+    activeDbFilters.years.length === 0 &&
+    activeDbFilters.months.length === 0 &&
+    activeDbFilters.days.length === 0 &&
+    activeDbFilters.warehouses.length === 0
+  ) {
+    return docList;
+  }
   return docList.filter(doc => {
     const docDate = new Date(doc.date);
     const docYear = String(docDate.getFullYear());
@@ -7527,15 +7732,22 @@ function applyFieldCoordinates(type) {
   let containerWidth, containerHeight, wrapperWidth, wrapperHeight;
   
   if (type === "T&M") {
-    containerWidth = 550;
-    containerHeight = 550;
+    // Rótulo pequeño T&M: alineado en la parte superior y centrado horizontalmente
+    containerWidth = 612;
+    containerHeight = 480;
     wrapperWidth = 550;
-    wrapperHeight = 428; // 550 / 1.285 aspect ratio
+    wrapperHeight = 428; // 550 / 1.285 aspect ratio (conserva coordenadas internas exactas)
+    container.style.justifyContent = "center";
+    container.style.alignItems = "flex-start";
+    container.style.paddingTop = "18px";
   } else {
     containerWidth = 792;
     containerHeight = 612;
     wrapperWidth = 723; // 25.5 cm (25.5 * 28.346)
     wrapperHeight = 439; // 15.5 cm (15.5 * 28.346)
+    container.style.justifyContent = "center";
+    container.style.alignItems = "center";
+    container.style.paddingTop = "0px";
   }
   
   container.style.width = containerWidth + "px";
@@ -8073,16 +8285,17 @@ async function exportarRotuloPDF() {
     }
 
     const JsPDFCtor = getJsPDFConstructor();
-    const format = tipo === "T&M" ? [5.73, 5.73] : 'letter';
-    const orientation = tipo === "T&M" ? 'portrait' : 'landscape';
+    const isTym = tipo === "T&M";
+    const format = 'letter';
+    const orientation = isTym ? 'portrait' : 'landscape';
 
     if (JsPDFCtor) {
-      const containerW = tipo === "T&M" ? 550 : 792;
-      const containerH = tipo === "T&M" ? 550 : 612;
-      const wrapperW = tipo === "T&M" ? 550 : 723;
-      const wrapperH = tipo === "T&M" ? 428 : 439;
-      const offsetX = (containerW - wrapperW) / 2;
-      const offsetY = (containerH - wrapperH) / 2;
+      const wrapperW = isTym ? 550 : 723;
+      const wrapperH = isTym ? 428 : 439;
+      const containerW = isTym ? wrapperW : 792;
+      const containerH = isTym ? wrapperH : 612;
+      const offsetX = isTym ? 0 : (containerW - wrapperW) / 2;
+      const offsetY = isTym ? 0 : (containerH - wrapperH) / 2;
       const exportScale = 2.4;
 
       const exportCanvas = document.createElement("canvas");
@@ -8138,15 +8351,28 @@ async function exportarRotuloPDF() {
       });
       const pageW = pdf.internal.pageSize.getWidth();
       const pageH = pdf.internal.pageSize.getHeight();
-      pdf.addImage(jpegDataUrl, "JPEG", 0, 0, pageW, pageH, undefined, "FAST");
+
+      if (isTym) {
+        // Rótulo T&M (más pequeño): alineado en la parte superior y centrado horizontalmente en hoja Carta
+        const labelWIn = 5.73;
+        const labelHIn = Number((labelWIn * (wrapperH / wrapperW)).toFixed(4));
+        const xIn = Number(((pageW - labelWIn) / 2).toFixed(4));
+        const yIn = 0.25;
+        pdf.addImage(jpegDataUrl, "JPEG", xIn, yIn, labelWIn, labelHIn, undefined, "FAST");
+      } else {
+        pdf.addImage(jpegDataUrl, "JPEG", 0, 0, pageW, pageH, undefined, "FAST");
+      }
       pdf.save(filename);
     } else {
       const container = document.getElementById("rotulo-pdf-container");
+      const wrapper = document.getElementById("rotulo-scaled-wrapper");
+      const sourceEl = isTym ? (wrapper || container) : container;
       const prevTransform = container ? container.style.transform : "";
       if (container) container.style.transform = "none";
       try {
-        await html2pdf().from(container).set({
-          margin: 0,
+        const marginOpt = isTym ? [0.25, 1.385, 0, 1.385] : 0;
+        await html2pdf().from(sourceEl).set({
+          margin: marginOpt,
           filename: filename,
           image: { type: 'jpeg', quality: 0.95 },
           html2canvas: { scale: 1.5, useCORS: true, logging: false, allowTaint: false },
@@ -8283,11 +8509,13 @@ window.onload = function() {
   }
 
   if (State.activeUser) {
-    showApp();
+    if (!_initialAppRendered) {
+      showApp();
+    }
   } else {
     showLogin();
+    refreshIconsIn(document.getElementById("login-container"));
   }
-  lucide.createIcons();
 };
 // Lógica inicial de PDF Exportación (sin cambios)
 const btnExportar = document.getElementById("btn-exportar-doc");
@@ -10442,7 +10670,7 @@ function syncCustomMultiSelect(selectEl) {
     btn.className = "custom-dropdown-btn";
     btn.innerHTML = `
       <span id="${selectId}-dropdown-label" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${defaultLabel}</span>
-      <i data-lucide="chevron-down" style="width: 16px; height: 16px; color: var(--text-muted); flex-shrink: 0;"></i>
+      <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width: 16px; height: 16px; color: var(--text-muted); flex-shrink: 0;"><path d="m6 9 6 6 6-6"/></svg>
     `;
 
     menu = document.createElement("div");
@@ -10473,8 +10701,6 @@ function syncCustomMultiSelect(selectEl) {
     menu.onclick = (e) => {
       e.stopPropagation();
     };
-
-    if (typeof lucide !== "undefined") lucide.createIcons();
   } else {
     btn = document.getElementById(`${selectId}-dropdown-btn`);
     menu = document.getElementById(`${selectId}-dropdown-menu`);
@@ -10569,7 +10795,11 @@ document.addEventListener("click", (e) => {
 });
 
 document.addEventListener("DOMContentLoaded", () => {
-  syncAllCustomMultiSelects();
+  refreshIconsIn(document.getElementById("login-container"));
+  const scheduleIdle = window.requestIdleCallback || ((cb) => setTimeout(cb, 250));
+  scheduleIdle(() => {
+    syncAllCustomMultiSelects();
+  });
 });
 
 // --- MODULO: INFORMACIÓN PRODUCTOS ---
@@ -11270,7 +11500,7 @@ function renderBajaRotacionTable() {
   const frag = document.createDocumentFragment();
   matchedRows.forEach(row => {
     const p = row.product;
-    const photoHtml = p.photo
+    const photoHtml = hasRenderablePhoto(p.photo)
       ? `<img src="${p.photo}" loading="lazy" decoding="async" style="width: 38px; height: 38px; object-fit: cover; border-radius: 6px;" alt="${p.name}">`
       : `<span class="text-muted font-sm">—</span>`;
 
