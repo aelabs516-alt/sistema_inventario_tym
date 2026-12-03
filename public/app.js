@@ -8008,7 +8008,7 @@ function initRotulosModule() {
 
     const inputs = form.querySelectorAll("input, select");
     inputs.forEach(input => {
-      input.addEventListener("input", function() {
+      const syncInput = function() {
         if (this.tagName === "INPUT" && this.type !== "email" && this.id !== "rotulo-cc" && this.id !== "rotulo-celular") {
           const start = this.selectionStart;
           const end = this.selectionEnd;
@@ -8019,7 +8019,14 @@ function initRotulosModule() {
         }
         updateRotuloPreview();
         checkRotuloFormValidity();
-      });
+      };
+      input.addEventListener("input", syncInput);
+      input.addEventListener("change", syncInput);
+    });
+
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      exportarRotuloPDF();
     });
 
     const deptoSelect = document.getElementById("rotulo-departamento");
@@ -8138,25 +8145,34 @@ function updateRotuloPreview() {
 }
 
 function checkRotuloFormValidity() {
-  const nombre = document.getElementById("rotulo-nombre").value.trim();
-  const cc = document.getElementById("rotulo-cc").value.trim();
-  const celular = document.getElementById("rotulo-celular").value.trim();
-  const depto = document.getElementById("rotulo-departamento").value.trim();
-  const ciudadVal = document.getElementById("rotulo-ciudad").value.trim();
-  const direccion = document.getElementById("rotulo-direccion").value.trim();
   const btnExportar = document.getElementById("btn-exportar-rotulo-pdf");
-  if (!btnExportar || isExportingRotulo) return;
+  if (!btnExportar) return;
+  // Mantener el botón siempre clickeable (salvo mientras exporta) para mostrar validación clara si falta algún campo
+  btnExportar.disabled = Boolean(isExportingRotulo);
+}
 
-  let isValid = nombre.length > 0 && cc.length > 0 && celular.length >= 10 && celular.length <= 12 && depto.length > 0 && ciudadVal.length > 0 && direccion.length > 0;
-  
-  if (selectedLabelType === "ME") {
-    const prod = document.getElementById("rotulo-me-producto").value;
-    const serial = document.getElementById("rotulo-me-serial").value;
-    const trans = document.getElementById("rotulo-me-transportadora").value;
-    if (!prod || !serial || !trans) isValid = false;
+function downloadJsPdfBlob(pdf, filename) {
+  try {
+    const blob = pdf.output("blob");
+    if (blob && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = filename;
+      a.rel = "noopener";
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        try { document.body.removeChild(a); } catch (e) {}
+        try { URL.revokeObjectURL(blobUrl); } catch (e) {}
+      }, 2000);
+      return;
+    }
+  } catch (e) {
+    console.warn("Fallback a pdf.save():", e);
   }
-
-  btnExportar.disabled = !isValid;
+  pdf.save(filename);
 }
 
 function drawRotuloFieldText(ctx, text, x, y, maxWidth, fontPx, maxLines) {
@@ -8231,57 +8247,141 @@ function drawRotuloFieldText(ctx, text, x, y, maxWidth, fontPx, maxLines) {
 async function exportarRotuloPDF() {
   if (isExportingRotulo) return;
 
-  const nombre = document.getElementById("rotulo-nombre").value.trim().toUpperCase();
-  const cc = document.getElementById("rotulo-cc").value.trim().toUpperCase();
-  const celular = document.getElementById("rotulo-celular").value.trim().toUpperCase();
-  const depto = document.getElementById("rotulo-departamento").value.trim().toUpperCase();
-  const ciudadVal = document.getElementById("rotulo-ciudad").value.trim().toUpperCase();
-  const ciudad = `${ciudadVal} - ${depto}`;
-  const direccion = document.getElementById("rotulo-direccion").value.trim().toUpperCase();
-  const tipo = selectedLabelType;
-  const filename = `Rotulo_${tipo}_${nombre.replace(/\s+/g, '_')}_${Date.now()}.pdf`;
-
-  let maxRotNum = State.rotulos.length;
-  State.rotulos.forEach(r => {
-    if (r && typeof r.id === "string" && r.id.startsWith("ROT-")) {
-      const n = parseInt(r.id.slice(4), 10);
-      if (!isNaN(n) && n > maxRotNum) maxRotNum = n;
-    }
-  });
-  const folio = `ROT-${String(maxRotNum + 1).padStart(4, '0')}`;
-  const fechaStr = new Date().toISOString().split('T')[0];
-
-  const nuevoRotulo = {
-    id: folio,
-    date: fechaStr,
-    docType: "Rotulo",
-    labelType: tipo,
-    name: nombre,
-    cc: cc,
-    phone: celular,
-    city: ciudad,
-    address: direccion
-  };
-  
-  if (tipo === "ME") {
-    nuevoRotulo.sku = document.getElementById("rotulo-me-producto").value;
-    const prodObj = State.products.find(p => p.sku === nuevoRotulo.sku);
-    nuevoRotulo.prodName = prodObj ? prodObj.name : "";
-    nuevoRotulo.serial = document.getElementById("rotulo-me-serial").value;
-    nuevoRotulo.carrier = document.getElementById("rotulo-me-transportadora").value;
-  }
-
   const btnExportar = document.getElementById("btn-exportar-rotulo-pdf");
-  isExportingRotulo = true;
-  if (btnExportar) {
-    btnExportar.disabled = true;
-    btnExportar.innerHTML = `<svg class="spin" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg> Generando...`;
-  }
 
   try {
-    // Asegurar que la plantilla en caché esté lista (instantáneo desde la segunda vez)
+    const nombreEl = document.getElementById("rotulo-nombre");
+    const ccEl = document.getElementById("rotulo-cc");
+    const celularEl = document.getElementById("rotulo-celular");
+    const deptoEl = document.getElementById("rotulo-departamento");
+    const ciudadEl = document.getElementById("rotulo-ciudad");
+    const direccionEl = document.getElementById("rotulo-direccion");
+
+    const nombre = (nombreEl?.value || "").trim().toUpperCase();
+    const cc = (ccEl?.value || "").trim().toUpperCase();
+    const celularRaw = (celularEl?.value || "").trim();
+    const celular = celularRaw.replace(/\D/g, "");
+    const depto = (deptoEl?.value || "").trim().toUpperCase();
+    const ciudadVal = (ciudadEl?.value || "").trim().toUpperCase();
+    const direccion = (direccionEl?.value || "").trim().toUpperCase();
+    const tipo = selectedLabelType || "T&M";
+
+    if (!nombre) {
+      showCustomAlert("⚠️ Ingrese el nombre del destinatario para exportar el rótulo.", "warning");
+      nombreEl?.focus();
+      return;
+    }
+    if (!cc) {
+      showCustomAlert("⚠️ Ingrese la Cédula / CC del destinatario.", "warning");
+      ccEl?.focus();
+      return;
+    }
+    if (celular.length < 7 || celular.length > 12) {
+      showCustomAlert("⚠️ Ingrese un número de celular válido (entre 7 y 12 dígitos).", "warning");
+      celularEl?.focus();
+      return;
+    }
+    if (!depto) {
+      showCustomAlert("⚠️ Seleccione el Departamento de destino.", "warning");
+      deptoEl?.focus();
+      return;
+    }
+    if (!ciudadVal) {
+      showCustomAlert("⚠️ Seleccione la Ciudad de destino.", "warning");
+      ciudadEl?.focus();
+      return;
+    }
+    if (!direccion) {
+      showCustomAlert("⚠️ Ingrese la dirección completa de entrega.", "warning");
+      direccionEl?.focus();
+      return;
+    }
+
+    let meSku = "", meProdName = "", meSerial = "", meCarrier = "";
+    if (tipo === "ME") {
+      const prodEl = document.getElementById("rotulo-me-producto");
+      const serialEl = document.getElementById("rotulo-me-serial");
+      const transEl = document.getElementById("rotulo-me-transportadora");
+      meSku = prodEl?.value || "";
+      meSerial = serialEl?.value || "";
+      meCarrier = transEl?.value || "";
+      if (!meSku) {
+        showCustomAlert("⚠️ Seleccione el Producto ME / Accesorio ME para el rótulo.", "warning");
+        prodEl?.focus();
+        return;
+      }
+      if (!meSerial) {
+        showCustomAlert("⚠️ Seleccione el Serial Único del producto ME.", "warning");
+        serialEl?.focus();
+        return;
+      }
+      if (!meCarrier) {
+        showCustomAlert("⚠️ Seleccione la Transportadora para el envío ME.", "warning");
+        transEl?.focus();
+        return;
+      }
+      const prodObj = (State.products || []).find(p => p.sku === meSku);
+      meProdName = prodObj ? prodObj.name : "";
+    }
+
+    const ciudad = `${ciudadVal} - ${depto}`;
+    const safeTipo = tipo.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "TYM";
+    const safeNombre = nombre.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "DESTINATARIO";
+    const filename = `Rotulo_${safeTipo}_${safeNombre}_${Date.now()}.pdf`;
+
+    if (!Array.isArray(State.rotulos)) State.rotulos = [];
+    let maxRotNum = State.rotulos.length;
+    State.rotulos.forEach(r => {
+      if (r && typeof r.id === "string" && r.id.startsWith("ROT-")) {
+        const n = parseInt(r.id.slice(4), 10);
+        if (!isNaN(n) && n > maxRotNum) maxRotNum = n;
+      }
+    });
+    const folio = `ROT-${String(maxRotNum + 1).padStart(4, '0')}`;
+    const fechaStr = new Date().toISOString().split('T')[0];
+
+    const nuevoRotulo = {
+      id: folio,
+      date: fechaStr,
+      docType: "Rotulo",
+      labelType: tipo,
+      name: nombre,
+      cc: cc,
+      phone: celular,
+      city: ciudad,
+      address: direccion
+    };
+
+    if (tipo === "ME") {
+      nuevoRotulo.sku = meSku;
+      nuevoRotulo.prodName = meProdName;
+      nuevoRotulo.serial = meSerial;
+      nuevoRotulo.carrier = meCarrier;
+    }
+
+    isExportingRotulo = true;
+    if (btnExportar) {
+      btnExportar.disabled = true;
+      btnExportar.innerHTML = `<svg class="spin" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg> Generando...`;
+    }
+
+    // Asegurar que la plantilla en caché esté lista (con reintento y timeout seguro)
     if (!rotuloTemplateCache[tipo]) {
-      await activeTemplateReadyPromise;
+      const waitWithTimeout = (prom, ms = 6000) => Promise.race([
+        prom,
+        new Promise(resolve => setTimeout(resolve, ms))
+      ]);
+      await waitWithTimeout(activeTemplateReadyPromise, 6000);
+      if (!rotuloTemplateCache[tipo] && typeof pdfjsLib !== "undefined") {
+        const tplB64 = tipo === "ME"
+          ? (typeof ROTULO_TEMPLATE_ME_B64 !== "undefined" ? ROTULO_TEMPLATE_ME_B64 : "")
+          : (tipo === "Energía Solar"
+              ? (typeof ROTULO_TEMPLATE_ENERGIA_B64 !== "undefined" ? ROTULO_TEMPLATE_ENERGIA_B64 : "")
+              : (typeof ROTULO_TEMPLATE_TYM_B64 !== "undefined" ? ROTULO_TEMPLATE_TYM_B64 : ""));
+        if (tplB64) {
+          await waitWithTimeout(renderPdfTemplate(tplB64, tipo), 6000);
+        }
+      }
     }
 
     const JsPDFCtor = getJsPDFConstructor();
@@ -8319,13 +8419,22 @@ async function exportarRotuloPDF() {
         );
       }
 
+      const parseCoordPx = (valStr, refSize, fallbackVal) => {
+        if (!valStr) return fallbackVal;
+        const num = parseFloat(valStr);
+        if (isNaN(num)) return fallbackVal;
+        return String(valStr).includes("%") ? (num / 100) * refSize : num;
+      };
+
       const fieldValues = { nombre, cc, celular, ciudad, direccion };
+      const defaults = FIELD_COORDINATES[tipo] || FIELD_COORDINATES["T&M"];
       ["nombre", "cc", "celular", "ciudad", "direccion"].forEach(field => {
         const el = document.getElementById(`rotulo-val-${field}`);
         if (!el) return;
-        const leftPx = parseFloat(el.style.left) || 0;
-        const topPx = parseFloat(el.style.top) || 0;
-        const widthPx = parseFloat(el.style.width) || (wrapperW * 0.5);
+        const defCoord = defaults[field] || { left: "15%", top: "30%", width: "50%" };
+        const leftPx = parseCoordPx(el.style.left, wrapperW, parseCoordPx(defCoord.left, wrapperW, 0));
+        const topPx = parseCoordPx(el.style.top, wrapperH, parseCoordPx(defCoord.top, wrapperH, 0));
+        const widthPx = parseCoordPx(el.style.width, wrapperW, parseCoordPx(defCoord.width, wrapperW, wrapperW * 0.5));
         const fontSizePx = parseFloat(el.style.fontSize) || (wrapperW * 0.02);
 
         drawRotuloFieldText(
@@ -8362,8 +8471,8 @@ async function exportarRotuloPDF() {
       } else {
         pdf.addImage(jpegDataUrl, "JPEG", 0, 0, pageW, pageH, undefined, "FAST");
       }
-      pdf.save(filename);
-    } else {
+      downloadJsPdfBlob(pdf, filename);
+    } else if (typeof html2pdf !== "undefined") {
       const container = document.getElementById("rotulo-pdf-container");
       const wrapper = document.getElementById("rotulo-scaled-wrapper");
       const sourceEl = isTym ? (wrapper || container) : container;
@@ -8381,6 +8490,8 @@ async function exportarRotuloPDF() {
       } finally {
         if (container) container.style.transform = prevTransform;
       }
+    } else {
+      throw new Error("No se cargó la librería de generación de PDF. Recargue la página e intente de nuevo.");
     }
 
     State.rotulos.push(nuevoRotulo);
@@ -8395,10 +8506,11 @@ async function exportarRotuloPDF() {
     showCustomAlert(`Rótulo exportado con éxito. Folio registrado: ${folio}`, "success");
   } catch (err) {
     console.error("Error al exportar rótulo PDF:", err);
-    showCustomAlert("Hubo un error al generar el PDF del rótulo.", "error");
+    showCustomAlert("Hubo un error al generar el PDF del rótulo: " + (err && err.message ? err.message : "Error inesperado."), "error");
   } finally {
     isExportingRotulo = false;
     if (btnExportar) {
+      btnExportar.disabled = false;
       btnExportar.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="8 17 12 21 16 17"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29"/></svg> Exportar en PDF`;
     }
     checkRotuloFormValidity();

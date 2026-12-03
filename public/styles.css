@@ -758,6 +758,7 @@ input[type="text"],
 input[type="email"],
 input[type="password"],
 input[type="number"],
+input[type="tel"],
 input[type="date"],
 input[type="time"],
 select,
@@ -877,6 +878,12 @@ textarea:focus {
 .btn-sm {
   padding: 6px 12px;
   font-size: 0.75rem;
+}
+
+.btn:disabled,
+.btn[disabled] {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .btn-primary {
