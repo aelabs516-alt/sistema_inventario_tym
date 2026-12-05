@@ -2462,9 +2462,273 @@ function compressImageToBase64(file, maxWidth = 1000, maxHeight = 1000, quality 
   });
 }
 
+function isCarrierGuidePdfFile(file) {
+  if (!file) return false;
+  const mime = (file.type || "").toLowerCase();
+  const name = (file.name || "").toLowerCase();
+  return mime === "application/pdf" || name.endsWith(".pdf");
+}
+
+function isCarrierGuideImageFile(file) {
+  if (!file) return false;
+  const mime = (file.type || "").toLowerCase();
+  const name = (file.name || "").toLowerCase();
+  return mime.startsWith("image/") || /\.(jpe?g|png|gif|webp|bmp|svg|heic|heif)$/i.test(name);
+}
+
+function formatCarrierGuideFileSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 KB";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function readCarrierGuideFileAsDataURL(file) {
+  if (isCarrierGuidePdfFile(file)) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        const raw = String((event && event.target && event.target.result) || "");
+        const commaIdx = raw.indexOf(",");
+        const b64 = (commaIdx >= 0 ? raw.slice(commaIdx + 1) : raw).trim();
+        if (!b64) {
+          reject(new Error("El archivo PDF está vacío o no pudo leerse."));
+          return;
+        }
+        try {
+          const headSample = atob(b64.slice(0, 120));
+          if (!headSample.includes("%PDF-")) {
+            reject(new Error("El archivo seleccionado no corresponde a un documento PDF válido."));
+            return;
+          }
+        } catch (err) {
+          reject(new Error("Error al decodificar el archivo PDF de soporte."));
+          return;
+        }
+        resolve(`data:application/pdf;base64,${b64}`);
+      };
+      reader.onerror = () => reject(new Error("Error al leer el archivo PDF de soporte."));
+      reader.readAsDataURL(file);
+    });
+  }
+  if (isCarrierGuideImageFile(file)) {
+    return compressImageToBase64(file);
+  }
+  return Promise.reject(new Error("Formato de archivo no permitido. Adjunte una imagen o un archivo PDF."));
+}
+
+function isCarrierGuidePdfDataUrl(dataUrl, fileName = "") {
+  if (!dataUrl || typeof dataUrl !== "string" || dataUrl === "__LAZY_IMAGE__") return false;
+  if (dataUrl.startsWith("data:application/pdf")) return true;
+  if (String(fileName || "").toLowerCase().endsWith(".pdf")) return true;
+  const commaIdx = dataUrl.indexOf(",");
+  const b64Sample = (commaIdx >= 0 ? dataUrl.slice(commaIdx + 1, commaIdx + 24) : dataUrl.slice(0, 24)).trim();
+  return b64Sample.startsWith("JVBERi");
+}
+
+function carrierGuideDataUrlToBlob(dataUrl, fallbackMime = "application/octet-stream") {
+  const raw = String(dataUrl || "");
+  const commaIdx = raw.indexOf(",");
+  let mime = fallbackMime;
+  let b64 = raw;
+  if (commaIdx >= 0) {
+    const meta = raw.slice(0, commaIdx);
+    b64 = raw.slice(commaIdx + 1);
+    const match = meta.match(/^data:([^;]+)/i);
+    if (match && match[1]) mime = match[1];
+  }
+  const binary = atob(b64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return { blob: new Blob([bytes], { type: mime }), mime, bytes };
+}
+
+function openCarrierGuideInNewTab(dataUrl, isPdf = false) {
+  try {
+    const { blob } = carrierGuideDataUrlToBlob(dataUrl, isPdf ? "application/pdf" : "image/jpeg");
+    const blobUrl = URL.createObjectURL(blob);
+    window.open(blobUrl, "_blank", "noopener");
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 120000);
+  } catch (err) {
+    console.error("Error abriendo soporte de guía:", err);
+    showCustomAlert("No fue posible abrir el archivo de soporte en una nueva pestaña.");
+  }
+}
+
+function downloadCarrierGuideSupport(dataUrl, fileName, isPdf = false) {
+  try {
+    const { blob } = carrierGuideDataUrlToBlob(dataUrl, isPdf ? "application/pdf" : "image/jpeg");
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = blobUrl;
+    a.download = fileName || (isPdf ? "guia_transporte.pdf" : "guia_transporte.jpg");
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+  } catch (err) {
+    console.error("Error descargando soporte de guía:", err);
+    showCustomAlert("No fue posible descargar el archivo de soporte.");
+  }
+}
+
+function updateCarrierGuideFileInfoUI() {
+  const fileInput = document.getElementById("exit-carrier-guide-image");
+  const infoBox = document.getElementById("exit-carrier-guide-file-info");
+  if (!infoBox) return;
+
+  const clearInfoBox = () => {
+    infoBox.innerHTML = "";
+    infoBox.style.display = "none";
+    infoBox.classList.add("hidden");
+  };
+
+  const file = fileInput && fileInput.files && fileInput.files[0];
+  if (!file) {
+    clearInfoBox();
+    return;
+  }
+
+  if (file.size > 10 * 1024 * 1024) {
+    showCustomAlert("El archivo de soporte de la guía transportadora no puede superar los 10 MB.");
+    fileInput.value = "";
+    clearInfoBox();
+    return;
+  }
+
+  const isPdf = isCarrierGuidePdfFile(file);
+  const isImg = isCarrierGuideImageFile(file);
+  if (!isPdf && !isImg) {
+    showCustomAlert("Formato no permitido. Adjunte una imagen o un archivo PDF como soporte de envío.");
+    fileInput.value = "";
+    clearInfoBox();
+    return;
+  }
+
+  const badgeBg = isPdf ? "#dc2626" : "var(--primary)";
+  const badgeText = isPdf ? "PDF" : "IMAGEN";
+  infoBox.innerHTML = `
+    <div style="display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden;">
+      <span style="background: ${badgeBg}; color: #fff; font-weight: 700; font-size: 10px; padding: 2px 6px; border-radius: 4px; flex-shrink: 0;">${badgeText}</span>
+      <span style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-main); font-weight: 500;" title="${escapeHtmlAttrValue(file.name)}">${escapeHtmlAttrValue(file.name)}</span>
+      <span style="color: var(--text-muted); flex-shrink: 0;">(${formatCarrierGuideFileSize(file.size)})</span>
+    </div>
+    <button type="button" id="btn-remove-carrier-guide-file" class="btn btn-secondary btn-sm" style="padding: 2px 8px; font-size: 11px; flex-shrink: 0;">Quitar</button>
+  `;
+  infoBox.classList.remove("hidden");
+  infoBox.style.display = "flex";
+  const removeBtn = document.getElementById("btn-remove-carrier-guide-file");
+  if (removeBtn) {
+    removeBtn.onclick = function() {
+      fileInput.value = "";
+      clearInfoBox();
+    };
+  }
+}
+
+function populateSalidaCarrierGuideContainer(container, doc) {
+  if (!container || !doc || !doc.carrierGuide || doc.carrierGuide === "__LAZY_IMAGE__") return;
+
+  const isPdf = isCarrierGuidePdfDataUrl(doc.carrierGuide, doc.carrierGuideName);
+  const ext = isPdf ? "pdf" : "jpg";
+  const fileName = doc.carrierGuideName || `Guia_${doc.id}.${ext}`;
+
+  if (isPdf) {
+    container.innerHTML = `
+      <div style="font-weight: bold; margin-bottom: 8px; text-align: left;" class="label">Guía Transportadora (Soporte PDF):</div>
+      <div style="display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 12px; border: 1px solid var(--border-color); border-radius: var(--radius-sm); background: var(--bg-secondary);">
+        <div id="carrier-guide-pdf-preview-wrap" title="Clic para abrir el PDF en tamaño completo" style="cursor: pointer; width: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;">
+          <div style="display: inline-flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: var(--radius-sm); border: 1px dashed var(--border-color);">
+            <span style="background: #dc2626; color: #fff; font-weight: 700; font-size: 11px; padding: 2px 7px; border-radius: 4px;">PDF</span>
+            <span style="font-size: 13px; font-weight: 600; color: var(--text-main); word-break: break-all;">${escapeHtmlAttrValue(fileName)}</span>
+          </div>
+          <canvas id="carrier-guide-pdf-canvas" class="hidden" style="max-width: 100%; max-height: 280px; border-radius: var(--radius-sm); border: 1px solid var(--border-color); background: #ffffff; object-fit: contain;"></canvas>
+          <span id="carrier-guide-pdf-meta" class="text-muted font-sm">Clic para visualizar el documento completo</span>
+        </div>
+        <div style="display: flex; flex-wrap: wrap; justify-content: center; gap: 8px;">
+          <button type="button" class="btn btn-primary btn-sm btn-open-carrier-guide" style="display: inline-flex; align-items: center; gap: 6px;">
+            <i data-lucide="external-link" style="width: 14px; height: 14px;"></i> Ver PDF
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm btn-download-carrier-guide" style="display: inline-flex; align-items: center; gap: 6px;">
+            <i data-lucide="download" style="width: 14px; height: 14px;"></i> Descargar PDF
+          </button>
+        </div>
+      </div>
+    `;
+
+    const previewWrap = container.querySelector("#carrier-guide-pdf-preview-wrap");
+    if (previewWrap) previewWrap.onclick = () => openCarrierGuideInNewTab(doc.carrierGuide, true);
+    const openBtn = container.querySelector(".btn-open-carrier-guide");
+    if (openBtn) openBtn.onclick = () => openCarrierGuideInNewTab(doc.carrierGuide, true);
+    const dlBtn = container.querySelector(".btn-download-carrier-guide");
+    if (dlBtn) dlBtn.onclick = () => downloadCarrierGuideSupport(doc.carrierGuide, fileName, true);
+
+    if (typeof pdfjsLib !== "undefined") {
+      try {
+        const { bytes } = carrierGuideDataUrlToBlob(doc.carrierGuide, "application/pdf");
+        pdfjsLib.getDocument({ data: bytes }).promise.then(pdf => {
+          const metaEl = container.querySelector("#carrier-guide-pdf-meta");
+          if (metaEl) {
+            metaEl.textContent = pdf.numPages > 1
+              ? `Vista previa pág. 1 de ${pdf.numPages} — Clic para abrir PDF completo`
+              : `1 página — Clic para abrir PDF completo`;
+          }
+          return pdf.getPage(1);
+        }).then(page => {
+          const canvas = container.querySelector("#carrier-guide-pdf-canvas");
+          if (!canvas) return;
+          const baseVp = page.getViewport({ scale: 1 });
+          const targetScale = Math.min(1.6, 520 / Math.max(1, baseVp.width));
+          const vp = page.getViewport({ scale: targetScale });
+          canvas.width = vp.width;
+          canvas.height = vp.height;
+          const ctx = canvas.getContext("2d");
+          return page.render({ canvasContext: ctx, viewport: vp }).promise.then(() => {
+            canvas.classList.remove("hidden");
+          });
+        }).catch(err => {
+          console.warn("Vista previa en miniatura de PDF omitida:", err);
+        });
+      } catch (err) {
+        console.warn("No se pudo inicializar vista previa PDF:", err);
+      }
+    }
+  } else {
+    container.innerHTML = `
+      <div style="font-weight: bold; margin-bottom: 8px; text-align: left;" class="label">Guía Transportadora:</div>
+      <div style="display: flex; flex-direction: column; align-items: center; gap: 8px;">
+        <img src="${doc.carrierGuide}" alt="Guía Transportadora" class="carrier-guide-img-preview" title="Ver imagen en tamaño completo" style="max-width: 100%; max-height: 250px; border-radius: var(--radius-sm); border: 1px solid var(--border-color); object-fit: contain; cursor: pointer; transition: transform 0.2s ease;">
+        <div style="display: flex; flex-wrap: wrap; justify-content: center; gap: 8px;">
+          <button type="button" class="btn btn-secondary btn-sm btn-open-carrier-guide" style="display: inline-flex; align-items: center; gap: 6px;">
+            <i data-lucide="external-link" style="width: 14px; height: 14px;"></i> Ver tamaño completo
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm btn-download-carrier-guide" style="display: inline-flex; align-items: center; gap: 6px;">
+            <i data-lucide="download" style="width: 14px; height: 14px;"></i> Descargar
+          </button>
+        </div>
+      </div>
+    `;
+    const imgEl = container.querySelector(".carrier-guide-img-preview");
+    if (imgEl) imgEl.onclick = () => openCarrierGuideInNewTab(doc.carrierGuide, false);
+    const openBtn = container.querySelector(".btn-open-carrier-guide");
+    if (openBtn) openBtn.onclick = () => openCarrierGuideInNewTab(doc.carrierGuide, false);
+    const dlBtn = container.querySelector(".btn-download-carrier-guide");
+    if (dlBtn) dlBtn.onclick = () => downloadCarrierGuideSupport(doc.carrierGuide, fileName, false);
+  }
+
+  if (typeof refreshIconsIn === "function") {
+    refreshIconsIn(container);
+  } else if (typeof lucide !== "undefined") {
+    lucide.createIcons();
+  }
+}
+
 function resetStockExitForm() {
   currentExitItems = [];
   document.getElementById("form-stock-exit").reset();
+  updateCarrierGuideFileInfoUI();
 
   const today = new Date().toISOString().split("T")[0];
   document.getElementById("exit-date").value = today;
@@ -2691,6 +2955,9 @@ document.getElementById("exit-carrier").onchange = function() {
   }
 };
 
+document.getElementById("exit-carrier-guide-image")?.addEventListener("change", updateCarrierGuideFileInfoUI);
+document.getElementById("btn-clear-exit-form")?.addEventListener("click", resetStockExitForm);
+
 // Botón Añadir ítem al documento
 document.getElementById("btn-add-exit-item").onclick = function() {
   const sku = document.getElementById("exit-product-select").value;
@@ -2861,7 +3128,7 @@ document.getElementById("form-stock-exit").addEventListener("submit", async (e) 
   const notes = currentExitItems.map(item => item.notes).filter(n => n).join("; ");
 
   const hasMeProduct = currentExitItems.some(item => item.category === "ME" || item.category === "Accesorios ME" || item.category === "T&M");
-  let client = "", carrier = "", shippingCost = 0, seller = "", channel = "", ean = "", mastershop = "No", facturaElectronica = "No", carrierGuide = "";
+  let client = "", carrier = "", shippingCost = 0, seller = "", channel = "", ean = "", mastershop = "No", facturaElectronica = "No", carrierGuide = "", carrierGuideName = "";
   let ventaNum = "";
 
   if (hasMeProduct) {
@@ -2911,14 +3178,19 @@ document.getElementById("form-stock-exit").addEventListener("submit", async (e) 
     if (fileInput && fileInput.files && fileInput.files[0]) {
       const file = fileInput.files[0];
       if (file.size > 10 * 1024 * 1024) {
-        showCustomAlert("La imagen de la guía transportadora no puede superar los 10 MB.");
+        showCustomAlert("El archivo de soporte de la guía transportadora no puede superar los 10 MB.");
+        return;
+      }
+      if (!isCarrierGuidePdfFile(file) && !isCarrierGuideImageFile(file)) {
+        showCustomAlert("Formato no permitido. Adjunte una imagen o un archivo PDF como soporte de la guía transportadora.");
         return;
       }
       try {
-        carrierGuide = await compressImageToBase64(file);
+        carrierGuide = await readCarrierGuideFileAsDataURL(file);
+        carrierGuideName = file.name || (isCarrierGuidePdfFile(file) ? "guia_transporte.pdf" : "guia_transporte.jpg");
       } catch (error) {
-        console.error("Error al procesar la imagen de la guía:", error);
-        showCustomAlert("Error al procesar la imagen de la guía transportadora.");
+        console.error("Error al procesar el soporte de la guía:", error);
+        showCustomAlert(error.message || "Error al procesar el archivo de soporte de la guía transportadora.");
         return;
       }
     }
@@ -2947,6 +3219,7 @@ document.getElementById("form-stock-exit").addEventListener("submit", async (e) 
       clContacto,
       carrier,
       carrierGuide,
+      carrierGuideName,
       shippingCost,
       seller,
       channel,
@@ -2962,7 +3235,7 @@ document.getElementById("form-stock-exit").addEventListener("submit", async (e) 
   const folioNum = getNextFolio(State.salidas);
   const id = `SAL-${folioNum}`;
 
-  State.salidas.push({ id, date, warehouse: whGlobal, pve, items: [...currentExitItems], client, carrier, carrierGuide, shippingCost, seller, channel, mastershop, facturaElectronica, ean, notes, ventaNum });
+  State.salidas.push({ id, date, warehouse: whGlobal, pve, items: [...currentExitItems], client, carrier, carrierGuide, carrierGuideName, shippingCost, seller, channel, mastershop, facturaElectronica, ean, notes, ventaNum });
   invalidateInventoryCache();
   State.save(['salidas']);
   updateSummaryWidget();
@@ -5873,38 +6146,39 @@ function openDocumentDetailModal(id, type) {
   } else if (type === "Salida" && doc.carrierGuide) {
     if (doc.carrierGuide === "__LAZY_IMAGE__") {
       receiptHTML = `
-        <div class="mt-3 text-center border-top pt-2" id="lazy-doc-img-container">
+        <div class="mt-3 text-center border-top pt-2" id="salida-carrier-guide-container">
           <div style="font-weight: bold; margin-bottom: 8px; text-align: left;" class="label">Guía Transportadora:</div>
-          <span class="text-muted font-sm">Cargando imagen...</span>
+          <span class="text-muted font-sm">Cargando soporte de envío...</span>
         </div>
       `;
       fetch(`/api/salidas/${encodeURIComponent(doc.id)}`).then(r => r.json()).then(fullDoc => {
         if (fullDoc && fullDoc.carrierGuide) {
           doc.carrierGuide = fullDoc.carrierGuide;
+          if (fullDoc.carrierGuideName) doc.carrierGuideName = fullDoc.carrierGuideName;
           if (previousStateSnapshot && previousStateSnapshot.salidas) {
             const snapItem = previousStateSnapshot.salidas.find(x => x.id === doc.id);
-            if (snapItem) snapItem.carrierGuide = fullDoc.carrierGuide;
+            if (snapItem) {
+              snapItem.carrierGuide = fullDoc.carrierGuide;
+              if (fullDoc.carrierGuideName) snapItem.carrierGuideName = fullDoc.carrierGuideName;
+            }
           }
-          const container = document.getElementById("lazy-doc-img-container");
+          const container = document.getElementById("salida-carrier-guide-container");
           if (container) {
-            container.innerHTML = `
-              <div style="font-weight: bold; margin-bottom: 8px; text-align: left;" class="label">Guía Transportadora:</div>
-              <a href="${doc.carrierGuide}" target="_blank" title="Ver imagen en tamaño completo">
-                <img src="${doc.carrierGuide}" alt="Guía Transportadora" style="max-width: 100%; max-height: 250px; border-radius: var(--radius-sm); border: 1px solid var(--border-color); object-fit: contain; cursor: pointer; transition: transform 0.2s ease;">
-              </a>
-            `;
+            populateSalidaCarrierGuideContainer(container, doc);
           }
+        }
+      }).catch(err => {
+        console.error("Error cargando soporte de guía:", err);
+        const container = document.getElementById("salida-carrier-guide-container");
+        if (container) {
+          container.innerHTML = `
+            <div style="font-weight: bold; margin-bottom: 8px; text-align: left;" class="label">Guía Transportadora:</div>
+            <span class="text-danger font-sm">No se pudo cargar el soporte adjunto.</span>
+          `;
         }
       });
     } else {
-      receiptHTML = `
-        <div class="mt-3 text-center border-top pt-2">
-          <div style="font-weight: bold; margin-bottom: 8px; text-align: left;" class="label">Guía Transportadora:</div>
-          <a href="${doc.carrierGuide}" target="_blank" title="Ver imagen en tamaño completo">
-            <img src="${doc.carrierGuide}" alt="Guía Transportadora" style="max-width: 100%; max-height: 250px; border-radius: var(--radius-sm); border: 1px solid var(--border-color); object-fit: contain; cursor: pointer; transition: transform 0.2s ease;">
-          </a>
-        </div>
-      `;
+      receiptHTML = `<div class="mt-3 text-center border-top pt-2" id="salida-carrier-guide-container"></div>`;
     }
   }
 
@@ -5929,6 +6203,13 @@ function openDocumentDetailModal(id, type) {
     ${totalHTML}
     ${receiptHTML}
   `;
+
+  if (type === "Salida" && doc.carrierGuide && doc.carrierGuide !== "__LAZY_IMAGE__") {
+    const cgContainer = document.getElementById("salida-carrier-guide-container");
+    if (cgContainer) {
+      populateSalidaCarrierGuideContainer(cgContainer, doc);
+    }
+  }
 
   modal.classList.remove("hidden");
   lucide.createIcons();
@@ -11940,6 +12221,7 @@ function initVentaFacturaModalBindings() {
         client: updatedClientSummary,
         carrier: draft.carrier,
         carrierGuide: draft.carrierGuide,
+        carrierGuideName: draft.carrierGuideName || "",
         shippingCost: draft.shippingCost,
         seller: draft.seller,
         channel: draft.channel,

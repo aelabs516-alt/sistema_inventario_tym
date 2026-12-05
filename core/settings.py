@@ -131,7 +131,11 @@ SESSION_ABSOLUTE_TIMEOUT = env.int('SESSION_ABSOLUTE_TIMEOUT', default=43200)
 SESSION_COOKIE_AGE = SESSION_ABSOLUTE_TIMEOUT
 SESSION_SAVE_EVERY_REQUEST = False
 
-# --- 4. HARDENING: RATE LIMITING Y CABECERAS HTTP ---
+# --- 4. HARDENING: RATE LIMITING, LÍMITES DE PAYLOAD Y CABECERAS HTTP ---
+# Permitir payloads JSON Base64 para soportes PDF/imágenes de hasta 10 MB (~14 MB en Base64)
+DATA_UPLOAD_MAX_MEMORY_SIZE = env.int('DATA_UPLOAD_MAX_MEMORY_SIZE', default=25 * 1024 * 1024)
+FILE_UPLOAD_MAX_MEMORY_SIZE = env.int('FILE_UPLOAD_MAX_MEMORY_SIZE', default=25 * 1024 * 1024)
+
 RATE_LIMIT_LOGIN_PER_MIN = env.int('RATE_LIMIT_LOGIN_PER_MIN', default=5)
 RATE_LIMIT_GENERAL_PER_MIN = env.int('RATE_LIMIT_GENERAL_PER_MIN', default=120)
 X_FRAME_OPTIONS = env('X_FRAME_OPTIONS', default='DENY')
@@ -144,6 +148,8 @@ CONTENT_SECURITY_POLICY = env(
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com data:; "
         "img-src 'self' data: blob: https://images.unsplash.com https:; "
+        "frame-src 'self' blob: data:; "
+        "object-src 'self' blob: data:; "
         "connect-src 'self' data: blob: https://cdnjs.cloudflare.com;"
     ),
 )

@@ -1161,8 +1161,9 @@
                       <input type="text" id="exit-carrier-other" class="hidden mt-1" placeholder="Nombre de la transportadora">
                     </div>
                     <div class="form-group">
-                      <label for="exit-carrier-guide-image"><i data-lucide="image" style="width: 14px; height: 14px; vertical-align: middle; margin-right: 4px;"></i>Guía Transportadora (Imagen, Máx. 10MB)</label>
-                      <input type="file" id="exit-carrier-guide-image" accept="image/*">
+                      <label for="exit-carrier-guide-image"><i data-lucide="file-plus" style="width: 14px; height: 14px; vertical-align: middle; margin-right: 4px;"></i>Guía Transportadora — Soporte de Envío (Imagen o PDF, Máx. 10MB)</label>
+                      <input type="file" id="exit-carrier-guide-image" accept="image/*,application/pdf,.pdf">
+                      <div id="exit-carrier-guide-file-info" class="hidden" style="margin-top: 6px; display: none; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border: 1px solid var(--border-color); border-radius: var(--radius-sm); background: var(--bg-secondary); font-size: 12px;"></div>
                     </div>
                     <div class="form-group">
                       <label for="exit-shipping-cost">Valor Envío ($)</label>
@@ -3320,6 +3321,6 @@
 
   <!-- Script Principal -->
   <script src="colombia_geodata.js"></script>
-  <script src="app.js?v=19"></script>
+  <script src="app.js?v=20"></script>
 </body>
 </html>

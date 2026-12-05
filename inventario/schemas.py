@@ -35,8 +35,8 @@ def sanitize_scalar(value: Any, is_key: bool = False) -> Any:
         cleaned = value.replace("\x00", "")
         if is_key and (cleaned in NOSQL_FORBIDDEN_KEYS or cleaned.startswith("$")):
             raise ValueError(f"Clave de payload no permitida por política de seguridad: {cleaned}")
-        # Omitir inspección regex pesada en cadenas Base64 de imágenes/soportes
-        if len(cleaned) < 2048 and not cleaned.startswith("data:image/"):
+        # Omitir inspección regex pesada en cadenas Base64 de imágenes/soportes PDF
+        if len(cleaned) < 2048 and not cleaned.startswith(("data:image/", "data:application/pdf")):
             if DANGEROUS_SQL_PATTERN.search(cleaned):
                 raise ValueError("Secuencia potencialmente maliciosa detectada en el payload.")
         return cleaned
