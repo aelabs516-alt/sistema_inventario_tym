@@ -3244,17 +3244,41 @@
             </div>
           </div>
 
-          <!-- Tabla de Ítems capturados de la Venta -->
+          <!-- Barra de acciones especiales y Tabla de Ítems -->
+          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 8px;">
+            <span style="font-size: 0.9rem; font-weight: 600; color: var(--text-main);">Ítems de la Factura</span>
+            <div id="vf-items-actions" style="display: flex; align-items: center; gap: 16px; flex-wrap: wrap;">
+              <!-- Switch Agregar Envío -->
+              <div style="display: flex; align-items: center; gap: 6px;">
+                <span style="font-size: 12px; color: #0f766e; font-weight: bold;">Agregar Envío</span>
+                <label class="switch" style="margin: 0;">
+                  <input type="checkbox" id="vf-toggle-envio">
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <!-- Switch Agregar Producto no creado -->
+              <div style="display: flex; align-items: center; gap: 6px;">
+                <span style="font-size: 12px; color: #7c3aed; font-weight: bold;">Agregar Producto no creado</span>
+                <label class="switch" style="margin: 0;">
+                  <input type="checkbox" id="vf-toggle-custom-prod">
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+          </div>
+
           <div class="table-responsive" style="border: 1px solid var(--border-color); border-radius: var(--radius-sm); margin-bottom: 16px; max-height: 240px; overflow-y: auto;">
             <table class="table" id="table-vf-items" style="margin-bottom: 0;">
               <thead>
                 <tr>
-                  <th style="width: 70px; text-align: center;">Cant.</th>
+                  <th style="width: 78px; text-align: center;">Cant.</th>
                   <th>Producto / Descripción</th>
                   <th style="width: 120px;">Categoría</th>
                   <th style="width: 145px;">Valor Unidad ($)</th>
                   <th style="width: 145px;">Valor Dcto ($)</th>
                   <th style="width: 140px; text-align: right;">Valor Total</th>
+                  <th style="width: 46px;"></th>
                 </tr>
               </thead>
               <tbody>
@@ -3321,6 +3345,6 @@
 
   <!-- Script Principal -->
   <script src="colombia_geodata.js"></script>
-  <script src="app.js?v=20"></script>
+  <script src="app.js?v=21"></script>
 </body>
 </html>
