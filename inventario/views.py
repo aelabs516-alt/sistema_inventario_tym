@@ -2,7 +2,7 @@ import json
 import re
 from functools import wraps
 from urllib.parse import unquote
-from django.db import connection, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Q
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -21,6 +21,14 @@ from .models import (
 )
 from .schemas import parse_login_payload, validate_and_sanitize_payload
 from .serializers import ProductSerializer
+from .services import (
+    BillingValidationError,
+    ConcurrencyConflictError,
+    create_factura_atomic,
+    create_salida_and_optional_factura_atomic,
+    get_next_consecutive_preview,
+    sync_sequence_floor_if_needed,
+)
 
 MODEL_MAPPING = {
     'users': AppUser,
@@ -724,6 +732,74 @@ def update_product_consistent_view(request):
         return JsonResponse({'error': str(e)}, status=500)
 
 
+def _is_active_user_admin(request) -> bool:
+    active_email = request.session.get('active_user_email')
+    if not active_email:
+        return False
+    active_user = AppUser.objects.only('data').filter(id=active_email).first()
+    return bool(
+        active_user
+        and isinstance(active_user.data, dict)
+        and active_user.data.get('role') == 'Administrador'
+    )
+
+
+@require_http_methods(["GET"])
+@never_cache
+@require_auth
+def facturacion_next_preview_view(request):
+    try:
+        doc_type = request.GET.get('docType') or 'Cotización'
+        preview = get_next_consecutive_preview(doc_type)
+        return JsonResponse(preview)
+    except (BillingValidationError, ValueError) as ve:
+        return JsonResponse({'error': str(ve)}, status=400)
+    except Exception as e:
+        return JsonResponse({'error': str(e)}, status=500)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+@require_auth
+def create_factura_atomic_view(request):
+    try:
+        raw_body = json.loads(request.body) if request.body else {}
+        body = validate_and_sanitize_payload(raw_body)
+        active_email = request.session.get('active_user_email') or ''
+        result = create_factura_atomic(body, active_user_email=active_email, request=request)
+        status_code = 200 if result.get('idempotent_replay') else 201
+        return JsonResponse(result, status=status_code)
+    except ConcurrencyConflictError as ce:
+        return JsonResponse({'error': str(ce)}, status=409)
+    except (BillingValidationError, ValueError) as ve:
+        return JsonResponse({'error': str(ve)}, status=400)
+    except Exception as e:
+        return JsonResponse({'error': str(e)}, status=500)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+@require_auth
+def create_salida_atomic_view(request):
+    try:
+        raw_body = json.loads(request.body) if request.body else {}
+        body = validate_and_sanitize_payload(raw_body)
+        active_email = request.session.get('active_user_email') or ''
+        result = create_salida_and_optional_factura_atomic(
+            body,
+            active_user_email=active_email,
+            request=request,
+        )
+        status_code = 200 if result.get('idempotent_replay') else 201
+        return JsonResponse(result, status=status_code)
+    except ConcurrencyConflictError as ce:
+        return JsonResponse({'error': str(ce)}, status=409)
+    except (BillingValidationError, ValueError) as ve:
+        return JsonResponse({'error': str(ve)}, status=400)
+    except Exception as e:
+        return JsonResponse({'error': str(e)}, status=500)
+
+
 @csrf_exempt
 @require_http_methods(["GET", "POST", "PUT", "DELETE"])
 @require_auth
@@ -752,6 +828,23 @@ def api_resource(request, resource_name, resource_id=None):
             raw_data = json.loads(request.body)
             data = validate_and_sanitize_payload(raw_data)
 
+            # Creación atómica directa si se envía POST a /api/facturacion o /api/salidas
+            if resource_name == 'facturacion' and request.method == "POST" and not resource_id:
+                active_email = request.session.get('active_user_email') or ''
+                result = create_factura_atomic(data, active_user_email=active_email, request=request)
+                status_code = 200 if result.get('idempotent_replay') else 201
+                return JsonResponse(result, status=status_code)
+
+            if resource_name == 'salidas' and request.method == "POST" and not resource_id:
+                active_email = request.session.get('active_user_email') or ''
+                result = create_salida_and_optional_factura_atomic(data, active_user_email=active_email, request=request)
+                status_code = 200 if result.get('idempotent_replay') else 201
+                return JsonResponse(result, status=status_code)
+
+            is_explicit_edit = None
+            if isinstance(data, dict) and '_isEdit' in data:
+                is_explicit_edit = bool(data.pop('_isEdit'))
+
             if id_field is None:
                 obj_id = str(data)
             else:
@@ -764,68 +857,102 @@ def api_resource(request, resource_name, resource_id=None):
 
             original_resource_id = str(resource_id) if resource_id else obj_id
 
-            if resource_name == 'products' and isinstance(data, dict):
-                dup_err = _validate_product_uniqueness(
-                    obj_id,
-                    str(data.get('barcode') or ''),
-                    exclude_sku=original_resource_id,
-                )
-                if dup_err:
-                    return JsonResponse({'error': dup_err}, status=400)
+            with transaction.atomic():
+                if resource_name == 'products' and isinstance(data, dict):
+                    dup_err = _validate_product_uniqueness(
+                        obj_id,
+                        str(data.get('barcode') or ''),
+                        exclude_sku=original_resource_id,
+                    )
+                    if dup_err:
+                        return JsonResponse({'error': dup_err}, status=400)
 
-            if resource_id and str(resource_id) != obj_id:
-                model_class.objects.filter(id=resource_id).delete()
-                resource_id = obj_id
-            elif not resource_id:
-                resource_id = obj_id
+                if resource_id and str(resource_id) != obj_id:
+                    if resource_name in ('facturacion', 'salidas') and not _is_active_user_admin(request):
+                        return JsonResponse({'error': 'Solo un Administrador puede modificar este documento'}, status=403)
+                    model_class.objects.filter(id=resource_id).delete()
+                    resource_id = obj_id
+                elif not resource_id:
+                    resource_id = obj_id
 
-            existing_obj = model_class.objects.only('id', 'data').filter(id=resource_id).first()
+                existing_obj = model_class.objects.select_for_update().filter(id=resource_id).first()
 
-            if isinstance(data, dict) and resource_name in ('products', 'users', 'salidas', 'reservas', 'garantias'):
-                if existing_obj and isinstance(existing_obj.data, dict):
-                    if resource_name in ('products', 'users') and data.get('photo') == '__LAZY_IMAGE__':
-                        data['photo'] = existing_obj.data.get('photo', '')
-                    elif resource_name == 'salidas' and data.get('carrierGuide') == '__LAZY_IMAGE__':
-                        data['carrierGuide'] = existing_obj.data.get('carrierGuide', '')
-                    elif resource_name == 'reservas' and data.get('receipt') == '__LAZY_IMAGE__':
-                        data['receipt'] = existing_obj.data.get('receipt', '')
-                    elif resource_name == 'garantias' and isinstance(data.get('evidence'), dict) and data['evidence'].get('data') == '__LAZY_IMAGE__':
-                        data['evidence'] = existing_obj.data.get('evidence')
+                if isinstance(data, dict) and resource_name in ('products', 'users', 'salidas', 'reservas', 'garantias'):
+                    if existing_obj and isinstance(existing_obj.data, dict):
+                        if resource_name in ('products', 'users') and data.get('photo') == '__LAZY_IMAGE__':
+                            data['photo'] = existing_obj.data.get('photo', '')
+                        elif resource_name == 'salidas' and data.get('carrierGuide') == '__LAZY_IMAGE__':
+                            data['carrierGuide'] = existing_obj.data.get('carrierGuide', '')
+                        elif resource_name == 'reservas' and data.get('receipt') == '__LAZY_IMAGE__':
+                            data['receipt'] = existing_obj.data.get('receipt', '')
+                        elif resource_name == 'garantias' and isinstance(data.get('evidence'), dict) and data['evidence'].get('data') == '__LAZY_IMAGE__':
+                            data['evidence'] = existing_obj.data.get('evidence')
 
-            if resource_name == 'facturacion' and existing_obj is not None:
-                active_email = request.session.get('active_user_email')
-                active_user = AppUser.objects.only('data').filter(id=active_email).first()
-                if not active_user or not isinstance(active_user.data, dict) or active_user.data.get('role') != 'Administrador':
-                    return JsonResponse({'error': 'Solo un Administrador puede modificar este documento'}, status=403)
+                if resource_name in ('facturacion', 'salidas') and existing_obj is not None:
+                    if is_explicit_edit is False:
+                        return JsonResponse({
+                            'error': f'El consecutivo {resource_id} ya fue asignado a otro documento. Genere el documento mediante el flujo transaccional.'
+                        }, status=409)
+                    if not _is_active_user_admin(request):
+                        return JsonResponse({'error': 'Solo un Administrador puede modificar este documento'}, status=403)
 
-            # Regla de negocio: No permitir crear Factura De Venta de productos ME / Accesorios ME sin venta asociada (salidaId)
-            if resource_name == 'facturacion' and existing_obj is None and isinstance(data, dict):
-                if data.get('docType') == 'Factura De Venta' and not data.get('salidaId'):
-                    doc_items = data.get('items') or []
-                    if doc_items:
-                        me_names = set()
-                        for p_data in Product.objects.only('data').values_list('data', flat=True):
-                            if isinstance(p_data, dict) and p_data.get('category') in ('ME', 'Accesorios ME'):
-                                me_names.add(str(p_data.get('name', '')).strip().upper())
-                        for it in doc_items:
-                            if isinstance(it, dict) and str(it.get('desc', '')).strip().upper() in me_names:
-                                return JsonResponse({
-                                    'error': 'No se puede generar una Factura de Venta de productos ME o Accesorios ME sin registrar primero la venta en el módulo Ventas.'
-                                }, status=400)
+                # Regla de negocio: No permitir crear Factura De Venta de productos ME / Accesorios ME sin venta asociada (salidaId)
+                if resource_name == 'facturacion' and existing_obj is None and isinstance(data, dict):
+                    if data.get('docType') == 'Factura De Venta' and not data.get('salidaId'):
+                        doc_items = data.get('items') or []
+                        if doc_items:
+                            me_names = set()
+                            for p_data in Product.objects.only('data').values_list('data', flat=True):
+                                if isinstance(p_data, dict) and p_data.get('category') in ('ME', 'Accesorios ME'):
+                                    me_names.add(str(p_data.get('name', '')).strip().upper())
+                            for it in doc_items:
+                                if isinstance(it, dict) and str(it.get('desc', '')).strip().upper() in me_names:
+                                    return JsonResponse({
+                                        'error': 'No se puede generar una Factura de Venta de productos ME o Accesorios ME sin registrar primero la venta en el módulo Ventas.'
+                                    }, status=400)
 
-            # Detectar cambio de privilegios o contraseña en usuarios para rotar/revocar sesiones (Anti-Fixation)
-            privilege_changed = False
-            if resource_name == 'users' and existing_obj and isinstance(existing_obj.data, dict) and isinstance(data, dict):
-                old_role = existing_obj.data.get('role')
-                old_perms = existing_obj.data.get('perms')
-                old_pwd = existing_obj.data.get('password')
-                if (data.get('role') != old_role) or (data.get('perms') != old_perms) or (data.get('password') != old_pwd):
-                    privilege_changed = True
+                # Regla simétrica en Salidas: No permitir crear Salida directa de productos ME / Accesorios ME sin facturaId asociada
+                if resource_name == 'salidas' and existing_obj is None and isinstance(data, dict):
+                    is_xls_import = str(resource_id or '').strip().upper().startswith('SAL-XLS-')
+                    is_reserva_dispatch = str(data.get('pve') or '').strip() == 'Reserva'
+                    if not is_xls_import and not is_reserva_dispatch and not data.get('facturaId'):
+                        sal_items = data.get('items') or []
+                        if sal_items:
+                            me_skus = set()
+                            for pid, p_data in Product.objects.only('id', 'data').values_list('id', 'data'):
+                                if isinstance(p_data, dict) and p_data.get('category') in ('ME', 'Accesorios ME'):
+                                    me_skus.add(str(p_data.get('sku') or pid or '').strip().upper())
+                            for it in sal_items:
+                                if isinstance(it, dict):
+                                    it_cat = str(it.get('category') or '').strip()
+                                    it_sku = str(it.get('sku') or '').strip().upper()
+                                    if it_cat in ('ME', 'Accesorios ME') or (it_sku and it_sku in me_skus):
+                                        return JsonResponse({
+                                            'error': 'Toda salida de productos ME o Accesorios ME debe procesarse junto con su Factura de Venta mediante la transacción atómica.'
+                                        }, status=400)
 
-            model_class.objects.update_or_create(
-                id=resource_id,
-                defaults={'data': data}
-            )
+                # Detectar cambio de privilegios o contraseña en usuarios para rotar/revocar sesiones (Anti-Fixation)
+                privilege_changed = False
+                if resource_name == 'users' and existing_obj and isinstance(existing_obj.data, dict) and isinstance(data, dict):
+                    old_role = existing_obj.data.get('role')
+                    old_perms = existing_obj.data.get('perms')
+                    old_pwd = existing_obj.data.get('password')
+                    if (data.get('role') != old_role) or (data.get('perms') != old_perms) or (data.get('password') != old_pwd):
+                        privilege_changed = True
+
+                if existing_obj is not None:
+                    existing_obj.data = data
+                    existing_obj.save()
+                else:
+                    created_obj = model_class.objects.create(id=resource_id, data=data)
+                    if resource_name == 'facturacion':
+                        sync_sequence_floor_if_needed(created_obj.doc_type, created_obj.consecutive_number)
+                    elif resource_name == 'salidas':
+                        seq_key = (
+                            'Salida' if created_obj.series == 'SAL'
+                            else ('Salida Excel' if created_obj.series == 'SAL-XLS' else None)
+                        )
+                        sync_sequence_floor_if_needed(seq_key, created_obj.consecutive_number)
 
             if privilege_changed:
                 active_email = (request.session.get('active_user_email') or '').lower()
@@ -836,7 +963,13 @@ def api_resource(request, resource_name, resource_id=None):
                     revoke_user_sessions(resource_id)
 
             return JsonResponse({'success': True, 'id': resource_id})
-        except ValueError as ve:
+        except ConcurrencyConflictError as ce:
+            return JsonResponse({'error': str(ce)}, status=409)
+        except IntegrityError:
+            return JsonResponse({
+                'error': f'Conflicto de unicidad en base de datos para el recurso {resource_name} ({resource_id}).'
+            }, status=409)
+        except (BillingValidationError, ValueError) as ve:
             return JsonResponse({'error': str(ve)}, status=400)
         except Exception as e:
             return JsonResponse({'error': str(e)}, status=500)
@@ -844,14 +977,13 @@ def api_resource(request, resource_name, resource_id=None):
     elif request.method == "DELETE":
         if not resource_id:
             return JsonResponse({'error': 'Missing ID for deletion'}, status=400)
-        if resource_name == 'facturacion':
-            active_email = request.session.get('active_user_email')
-            active_user = AppUser.objects.only('data').filter(id=active_email).first()
-            if not active_user or not isinstance(active_user.data, dict) or active_user.data.get('role') != 'Administrador':
+        if resource_name in ('facturacion', 'salidas'):
+            if not _is_active_user_admin(request):
                 return JsonResponse({'error': 'Solo un Administrador puede eliminar este documento'}, status=403)
         if resource_name == 'users':
             revoke_user_sessions(resource_id)
-        model_class.objects.filter(id=resource_id).delete()
+        with transaction.atomic():
+            model_class.objects.filter(id=resource_id).delete()
         return JsonResponse({'success': True})
 
 

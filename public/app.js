@@ -177,12 +177,20 @@ const State = {
         const previousSet = new Set(previousList);
         currentList.forEach(item => {
            if (!previousSet.has(item)) {
-              fetch(`/api/${model.key}/${encodeURIComponent(item)}`, { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify(item) });
+              fetch(`/api/${model.key}/${encodeURIComponent(item)}`, {
+                method: 'PUT',
+                credentials: 'same-origin',
+                headers: {'Content-Type':'application/json'},
+                body: JSON.stringify(item)
+              });
            }
         });
         previousList.forEach(item => {
            if (!currentSet.has(item)) {
-              fetch(`/api/${model.key}/${encodeURIComponent(item)}`, { method: 'DELETE' });
+              fetch(`/api/${model.key}/${encodeURIComponent(item)}`, {
+                method: 'DELETE',
+                credentials: 'same-origin'
+              });
            }
         });
         previousStateSnapshot[model.key] = [...currentList];
@@ -205,6 +213,7 @@ const State = {
         if (!prevItem || JSON.stringify(item) !== JSON.stringify(prevItem)) {
           fetch(`/api/${model.key}/${encodeURIComponent(id)}`, {
             method: 'PUT',
+            credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(item)
           });
@@ -216,7 +225,10 @@ const State = {
 
       previousMap.forEach((item, id) => {
         if (!currentMap.has(id)) {
-          fetch(`/api/${model.key}/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          fetch(`/api/${model.key}/${encodeURIComponent(id)}`, {
+            method: 'DELETE',
+            credentials: 'same-origin'
+          });
         }
       });
 
@@ -228,6 +240,77 @@ const State = {
 let previousStateSnapshot = null;
 let _photosHydrationInFlight = false;
 let _photosHydrationTimer = null;
+let _localMutationEpoch = 0;
+let _activeTransactionalWrites = 0;
+
+function generateIdempotencyKey() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return `idem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function deduplicateCollectionById(list, idField = "id") {
+  if (!Array.isArray(list)) return [];
+  const seen = new Map();
+  list.forEach(item => {
+    if (item && typeof item === "object" && item[idField]) {
+      seen.set(item[idField], item);
+    }
+  });
+  return Array.from(seen.values());
+}
+
+function upsertStateRecord(collectionKey, record, idField = "id", snapshotRecord = null) {
+  if (!record || !record[idField]) return;
+  _localMutationEpoch++;
+  const recId = record[idField];
+  const clonedLive = cloneStateCollection(record);
+  const clonedSnap = cloneStateCollection(snapshotRecord || record);
+
+  if (!Array.isArray(State[collectionKey])) {
+    State[collectionKey] = [];
+  }
+  const existingIdx = State[collectionKey].findIndex(x => x && x[idField] === recId);
+  if (existingIdx !== -1) {
+    State[collectionKey][existingIdx] = clonedLive;
+  } else {
+    State[collectionKey].push(clonedLive);
+  }
+
+  if (previousStateSnapshot) {
+    if (!Array.isArray(previousStateSnapshot[collectionKey])) {
+      previousStateSnapshot[collectionKey] = [];
+    }
+    const snapIdx = previousStateSnapshot[collectionKey].findIndex(x => x && x[idField] === recId);
+    if (snapIdx !== -1) {
+      previousStateSnapshot[collectionKey][snapIdx] = clonedSnap;
+    } else {
+      previousStateSnapshot[collectionKey].push(clonedSnap);
+    }
+  }
+  invalidateInventoryCache();
+}
+
+function removeStateRecord(collectionKey, recordId, idField = "id") {
+  if (!recordId) return;
+  _localMutationEpoch++;
+  if (Array.isArray(State[collectionKey])) {
+    State[collectionKey] = State[collectionKey].filter(x => !x || x[idField] !== recordId);
+  }
+  if (previousStateSnapshot && Array.isArray(previousStateSnapshot[collectionKey])) {
+    previousStateSnapshot[collectionKey] = previousStateSnapshot[collectionKey].filter(x => !x || x[idField] !== recordId);
+  }
+  invalidateInventoryCache();
+}
 
 function hasRenderablePhoto(val) {
   return Boolean(val && typeof val === "string" && val !== "__LAZY_IMAGE__");
@@ -363,6 +446,8 @@ function scheduleLazyPhotosHydration() {
 function applyInitialStatePayload(data, triggerAppShow = true) {
   if (!data || typeof data !== "object") return;
   Object.assign(State, data);
+  State.facturacion = deduplicateCollectionById(State.facturacion, "id");
+  State.salidas = deduplicateCollectionById(State.salidas, "id");
   if (!Array.isArray(State.pve) || State.pve.length === 0) {
     State.pve = [...DEFAULT_PVE];
   }
@@ -379,16 +464,36 @@ function applyInitialStatePayload(data, triggerAppShow = true) {
 
   if (triggerAppShow && State.activeUser) {
     if (typeof showApp === 'function') showApp();
+  } else if (!triggerAppShow) {
+    const factMod = document.getElementById("module-facturacion");
+    if (
+      factMod &&
+      !factMod.classList.contains("hidden") &&
+      typeof editingFacturaId !== "undefined" &&
+      !editingFacturaId &&
+      !isViewingFacturaReadOnly &&
+      !isExportingFactura &&
+      typeof updateFacturacionHeader === "function"
+    ) {
+      updateFacturacionHeader();
+    }
   }
 
   scheduleLazyPhotosHydration();
 }
 
 async function fetchInitialState(triggerAppShow = true) {
+  if (!triggerAppShow && _activeTransactionalWrites > 0) {
+    return;
+  }
+  const epochAtStart = _localMutationEpoch;
   try {
     const res = await fetch('/api/init-state', { credentials: 'same-origin' });
     if (res.ok) {
       const data = await res.json();
+      if (!triggerAppShow && (_activeTransactionalWrites > 0 || _localMutationEpoch !== epochAtStart)) {
+        return;
+      }
       applyInitialStatePayload(data, triggerAppShow);
     } else if (res.status === 401) {
       State.activeUser = null;
@@ -672,16 +777,56 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
   }
 });
 
+function clearAllTransientUserDrafts() {
+  if (typeof editingFacturaId !== "undefined") editingFacturaId = null;
+  if (typeof isViewingFacturaReadOnly !== "undefined") isViewingFacturaReadOnly = false;
+  if (typeof currentFacturaType !== "undefined") currentFacturaType = "Cotización";
+  if (typeof facturacionItems !== "undefined") facturacionItems = [];
+  if (typeof currentFacturaIdempotencyKey !== "undefined") {
+    currentFacturaIdempotencyKey = generateIdempotencyKey();
+  }
+  if (typeof resetFacturacionForm === "function" && document.getElementById("form-facturacion")) {
+    try { resetFacturacionForm(); } catch (e) {}
+  }
+
+  if (typeof resetVentaFacturaModalState === "function") {
+    try { resetVentaFacturaModalState(); } catch (e) {}
+  } else {
+    if (typeof _pendingVentaFacturaDraft !== "undefined") _pendingVentaFacturaDraft = null;
+    if (typeof _vfModalItems !== "undefined") _vfModalItems = [];
+    if (typeof _currentVentaFacturaIdempotencyKey !== "undefined") _currentVentaFacturaIdempotencyKey = null;
+    const vfModal = document.getElementById("modal-venta-factura");
+    if (vfModal) vfModal.classList.add("hidden");
+    const vfForm = document.getElementById("form-venta-factura");
+    if (vfForm) vfForm.reset();
+  }
+
+  if (typeof currentExitItems !== "undefined") currentExitItems = [];
+  if (typeof _currentExitIdempotencyKey !== "undefined") {
+    _currentExitIdempotencyKey = generateIdempotencyKey();
+  }
+  if (typeof selectedSerialsSet !== "undefined" && selectedSerialsSet) selectedSerialsSet.clear();
+  if (typeof availableSerialsForSelection !== "undefined") availableSerialsForSelection = [];
+  if (typeof resetStockExitForm === "function" && document.getElementById("form-stock-exit")) {
+    try { resetStockExitForm(); } catch (e) {}
+  }
+  if (typeof currentEntryItems !== "undefined") currentEntryItems = [];
+  if (typeof currentTransferItems !== "undefined") currentTransferItems = [];
+  if (typeof _currentReservaShipIdempotencyKey !== "undefined") _currentReservaShipIdempotencyKey = null;
+}
+
 document.getElementById("logout-btn").addEventListener("click", async () => {
   try {
-    await fetch('/api/auth/logout', { method: 'POST' });
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
   } catch(e) {}
   State.activeUser = null;
   localStorage.removeItem("inv360_active_user");
+  clearAllTransientUserDrafts();
   showLogin();
 });
 
 function showLogin() {
+  clearAllTransientUserDrafts();
   document.getElementById("login-container").classList.remove("hidden");
   document.getElementById("app-container").classList.add("hidden");
 }
@@ -872,6 +1017,9 @@ function onModuleOpen(moduleId) {
       requestAnimationFrame(syncRotuloPreviewScale);
     }
   } else if (moduleId === "module-facturacion") {
+    if (editingFacturaId || isViewingFacturaReadOnly) {
+      resetFacturacionForm();
+    }
     initFacturacionModule();
     if (typeof syncFacturaPreviewScale === "function") {
       requestAnimationFrame(syncFacturaPreviewScale);
@@ -2725,9 +2873,50 @@ function populateSalidaCarrierGuideContainer(container, doc) {
   }
 }
 
+let _isSubmittingStockExit = false;
+let _currentExitIdempotencyKey = generateIdempotencyKey();
+
 function resetStockExitForm() {
   currentExitItems = [];
-  document.getElementById("form-stock-exit").reset();
+  _currentExitIdempotencyKey = generateIdempotencyKey();
+  if (typeof selectedSerialsSet !== "undefined" && selectedSerialsSet) {
+    selectedSerialsSet.clear();
+  }
+  if (typeof availableSerialsForSelection !== "undefined") {
+    availableSerialsForSelection = [];
+  }
+  const selectSerialsModal = document.getElementById("modal-select-serials");
+  if (selectSerialsModal) selectSerialsModal.classList.add("hidden");
+
+  const exitForm = document.getElementById("form-stock-exit");
+  if (exitForm) exitForm.reset();
+
+  // Limpiar explícitamente todos los campos de cliente, seriales ME, guía, orden y transportadora "Otra"
+  [
+    "exit-product-qty",
+    "exit-product-obs",
+    "exit-client-nombre",
+    "exit-client-cedula",
+    "exit-client-contacto",
+    "exit-me-serials",
+    "exit-venta-num",
+    "exit-shipping-cost",
+    "exit-carrier-guide-image"
+  ].forEach(fid => {
+    const el = document.getElementById(fid);
+    if (el) el.value = "";
+  });
+
+  const carrierOtherInput = document.getElementById("exit-carrier-other");
+  if (carrierOtherInput) {
+    carrierOtherInput.value = "";
+    carrierOtherInput.classList.add("hidden");
+    carrierOtherInput.removeAttribute("required");
+  }
+
+  const ventaNumGroup = document.getElementById("group-exit-venta-num");
+  if (ventaNumGroup) ventaNumGroup.classList.add("hidden");
+
   updateCarrierGuideFileInfoUI();
 
   const today = new Date().toISOString().split("T")[0];
@@ -3120,7 +3309,15 @@ function renderExitItemsTable() {
 // Submit Procesar Salida
 document.getElementById("form-stock-exit").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const vfModalOpen = !document.getElementById("modal-venta-factura")?.classList.contains("hidden");
+  if (_isSubmittingStockExit || _isProcessingVentaFactura || vfModalOpen) return;
   if (currentExitItems.length === 0) { showCustomAlert("Agregue al menos un producto."); return; }
+
+  const exitFormEl = document.getElementById("form-stock-exit");
+  const exitSubmitBtn = exitFormEl ? exitFormEl.querySelector('button[type="submit"]') : null;
+  const exitClearBtn = document.getElementById("btn-clear-exit-form");
+  const exitAddItemBtn = document.getElementById("btn-add-exit-item");
+  const originalExitBtnHtml = exitSubmitBtn ? exitSubmitBtn.innerHTML : "";
 
   const date = document.getElementById("exit-date").value;
   const pve = document.getElementById("exit-pve").value;
@@ -3131,81 +3328,122 @@ document.getElementById("form-stock-exit").addEventListener("submit", async (e) 
   let client = "", carrier = "", shippingCost = 0, seller = "", channel = "", ean = "", mastershop = "No", facturaElectronica = "No", carrierGuide = "", carrierGuideName = "";
   let ventaNum = "";
 
-  if (hasMeProduct) {
-    const clNombre = document.getElementById("exit-client-nombre").value.trim().toUpperCase();
-    const clCedula = document.getElementById("exit-client-cedula").value.trim();
-    const clContacto = document.getElementById("exit-client-contacto").value.trim();
-    
-    if (!clNombre || !clCedula || !clContacto) {
-      showCustomAlert("Para esta categoría los datos del cliente son requeridos (Nombre, Cédula y Contacto).");
+  _isSubmittingStockExit = true;
+  if (exitSubmitBtn) {
+    exitSubmitBtn.disabled = true;
+    exitSubmitBtn.setAttribute("aria-busy", "true");
+    exitSubmitBtn.innerHTML = `<svg class="spin" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg> Procesando salida...`;
+  }
+  if (exitClearBtn) exitClearBtn.disabled = true;
+  if (exitAddItemBtn) exitAddItemBtn.disabled = true;
+
+  try {
+    if (hasMeProduct) {
+      const clNombre = document.getElementById("exit-client-nombre").value.trim().toUpperCase();
+      const clCedula = document.getElementById("exit-client-cedula").value.trim();
+      const clContacto = document.getElementById("exit-client-contacto").value.trim();
+      
+      if (!clNombre || !clCedula || !clContacto) {
+        showCustomAlert("Para esta categoría los datos del cliente son requeridos (Nombre, Cédula y Contacto).");
+        return;
+      }
+      client = `Nombre: ${clNombre} | Cédula: ${clCedula} | Contacto: ${clContacto}`;
+      
+      const carrierVal = document.getElementById("exit-carrier").value;
+      carrier = carrierVal === "Otra" ? document.getElementById("exit-carrier-other").value.trim() : carrierVal;
+      let scRaw = document.getElementById("exit-shipping-cost").value.replace(/\./g, "");
+      shippingCost = parseFloat(scRaw) || 0;
+      seller = document.getElementById("exit-seller").value;
+      channel = document.getElementById("exit-channel").value;
+      mastershop = document.getElementById("exit-mastershop").value;
+      facturaElectronica = document.getElementById("exit-factura-electronica").value;
+      ean = document.getElementById("exit-me-serials").value;
+
+      const pveLower = (pve || "").trim().toLowerCase();
+      const pveNorm = pveLower.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+      const mlValues = ["mercado libre despacho", "mercado libre flex", "mercado libre full"];
+      const isML = mlValues.includes(pveLower);
+      const isFalabella = pveLower === "falabella";
+      const isExito = pveLower === "éxito" || pveLower === "exito" || pveNorm === "exito";
+
+      if (isML || isFalabella || isExito) {
+        ventaNum = document.getElementById("exit-venta-num").value.trim();
+        const fieldName = isML ? "# Venta" : "Orden No.";
+        
+        if (!ventaNum) {
+          showCustomAlert(`El campo ${fieldName} es obligatorio para el punto de venta seleccionado.`);
+          return;
+        }
+        const exists = State.salidas.some(s => s.ventaNum === ventaNum);
+        if (exists) {
+          showCustomAlert(`No se puede guardar. El ${fieldName} ${ventaNum} ya ha sido registrado en otra salida (Venta duplicada).`);
+          return;
+        }
+      }
+
+      const fileInput = document.getElementById("exit-carrier-guide-image");
+      if (fileInput && fileInput.files && fileInput.files[0]) {
+        const file = fileInput.files[0];
+        if (file.size > 10 * 1024 * 1024) {
+          showCustomAlert("El archivo de soporte de la guía transportadora no puede superar los 10 MB.");
+          return;
+        }
+        if (!isCarrierGuidePdfFile(file) && !isCarrierGuideImageFile(file)) {
+          showCustomAlert("Formato no permitido. Adjunte una imagen o un archivo PDF como soporte de la guía transportadora.");
+          return;
+        }
+        try {
+          carrierGuide = await readCarrierGuideFileAsDataURL(file);
+          carrierGuideName = file.name || (isCarrierGuidePdfFile(file) ? "guia_transporte.pdf" : "guia_transporte.jpg");
+        } catch (error) {
+          console.error("Error al procesar el soporte de la guía:", error);
+          showCustomAlert(error.message || "Error al procesar el archivo de soporte de la guía transportadora.");
+          return;
+        }
+      }
+    }
+
+    const requiresMandatoryInvoice = currentExitItems.some(
+      item => item.category === "ME" || item.category === "Accesorios ME"
+    );
+
+    if (requiresMandatoryInvoice) {
+      const clNombre = document.getElementById("exit-client-nombre").value.trim().toUpperCase();
+      const clCedula = document.getElementById("exit-client-cedula").value.trim();
+      const clContacto = document.getElementById("exit-client-contacto").value.trim();
+
+      openVentaFacturaModal({
+        date,
+        warehouse: whGlobal,
+        pve,
+        items: currentExitItems.map(it => ({
+          ...it,
+          serials: Array.isArray(it.serials) ? [...it.serials] : []
+        })),
+        client,
+        clNombre,
+        clCedula,
+        clContacto,
+        carrier,
+        carrierGuide,
+        carrierGuideName,
+        shippingCost,
+        seller,
+        channel,
+        mastershop,
+        facturaElectronica,
+        ean,
+        notes,
+        ventaNum
+      });
       return;
     }
-    client = `Nombre: ${clNombre} | Cédula: ${clCedula} | Contacto: ${clContacto}`;
-    
-    const carrierVal = document.getElementById("exit-carrier").value;
-    carrier = carrierVal === "Otra" ? document.getElementById("exit-carrier-other").value.trim() : carrierVal;
-    let scRaw = document.getElementById("exit-shipping-cost").value.replace(/\./g, "");
-    shippingCost = parseFloat(scRaw) || 0;
-    seller = document.getElementById("exit-seller").value;
-    channel = document.getElementById("exit-channel").value;
-    mastershop = document.getElementById("exit-mastershop").value;
-    facturaElectronica = document.getElementById("exit-factura-electronica").value;
-    ean = document.getElementById("exit-me-serials").value;
 
-    const pveLower = (pve || "").trim().toLowerCase();
-    const pveNorm = pveLower.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-    const mlValues = ["mercado libre despacho", "mercado libre flex", "mercado libre full"];
-    const isML = mlValues.includes(pveLower);
-    const isFalabella = pveLower === "falabella";
-    const isExito = pveLower === "éxito" || pveLower === "exito" || pveNorm === "exito";
-
-    if (isML || isFalabella || isExito) {
-      ventaNum = document.getElementById("exit-venta-num").value.trim();
-      const fieldName = isML ? "# Venta" : "Orden No.";
-      
-      if (!ventaNum) {
-        showCustomAlert(`El campo ${fieldName} es obligatorio para el punto de venta seleccionado.`);
-        return;
-      }
-      const exists = State.salidas.some(s => s.ventaNum === ventaNum);
-      if (exists) {
-        showCustomAlert(`No se puede guardar. El ${fieldName} ${ventaNum} ya ha sido registrado en otra salida (Venta duplicada).`);
-        return;
-      }
+    if (!_currentExitIdempotencyKey) {
+      _currentExitIdempotencyKey = generateIdempotencyKey();
     }
 
-    const fileInput = document.getElementById("exit-carrier-guide-image");
-    if (fileInput && fileInput.files && fileInput.files[0]) {
-      const file = fileInput.files[0];
-      if (file.size > 10 * 1024 * 1024) {
-        showCustomAlert("El archivo de soporte de la guía transportadora no puede superar los 10 MB.");
-        return;
-      }
-      if (!isCarrierGuidePdfFile(file) && !isCarrierGuideImageFile(file)) {
-        showCustomAlert("Formato no permitido. Adjunte una imagen o un archivo PDF como soporte de la guía transportadora.");
-        return;
-      }
-      try {
-        carrierGuide = await readCarrierGuideFileAsDataURL(file);
-        carrierGuideName = file.name || (isCarrierGuidePdfFile(file) ? "guia_transporte.pdf" : "guia_transporte.jpg");
-      } catch (error) {
-        console.error("Error al procesar el soporte de la guía:", error);
-        showCustomAlert(error.message || "Error al procesar el archivo de soporte de la guía transportadora.");
-        return;
-      }
-    }
-  }
-
-  const requiresMandatoryInvoice = currentExitItems.some(
-    item => item.category === "ME" || item.category === "Accesorios ME"
-  );
-
-  if (requiresMandatoryInvoice) {
-    const clNombre = document.getElementById("exit-client-nombre").value.trim().toUpperCase();
-    const clCedula = document.getElementById("exit-client-cedula").value.trim();
-    const clContacto = document.getElementById("exit-client-contacto").value.trim();
-
-    openVentaFacturaModal({
+    const salidaPayload = {
       date,
       warehouse: whGlobal,
       pve,
@@ -3214,9 +3452,6 @@ document.getElementById("form-stock-exit").addEventListener("submit", async (e) 
         serials: Array.isArray(it.serials) ? [...it.serials] : []
       })),
       client,
-      clNombre,
-      clCedula,
-      clContacto,
       carrier,
       carrierGuide,
       carrierGuideName,
@@ -3228,19 +3463,59 @@ document.getElementById("form-stock-exit").addEventListener("submit", async (e) 
       ean,
       notes,
       ventaNum
-    });
-    return;
+    };
+
+    _activeTransactionalWrites++;
+    try {
+      const res = await fetch('/api/salidas/create-atomic', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Idempotency-Key': _currentExitIdempotencyKey
+        },
+        body: JSON.stringify({
+          idempotency_key: _currentExitIdempotencyKey,
+          salida: salidaPayload
+        })
+      });
+
+      const resData = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 409) {
+          _currentExitIdempotencyKey = generateIdempotencyKey();
+          fetchInitialState(false);
+        }
+        showCustomAlert(resData.error || "No fue posible procesar la salida. Verifique stock e intente nuevamente.", "error");
+        return;
+      }
+
+      const persistedSalida = resData.salida || { ...salidaPayload, id: resData.salida_id };
+      const liveSalida = { ...persistedSalida };
+      if (liveSalida.carrierGuide === "__LAZY_IMAGE__" && carrierGuide) {
+        liveSalida.carrierGuide = carrierGuide;
+      }
+      upsertStateRecord("salidas", liveSalida, "id", persistedSalida);
+      updateSummaryWidget();
+      resetStockExitForm();
+      showCustomAlert(`✅ Salida ${persistedSalida.id} procesada con éxito.`);
+    } finally {
+      _activeTransactionalWrites = Math.max(0, _activeTransactionalWrites - 1);
+    }
+  } catch (err) {
+    console.error("Error al procesar salida:", err);
+    showCustomAlert("Error de conexión al procesar la salida. Puede reintentar de forma segura sin duplicar.", "error");
+  } finally {
+    _isSubmittingStockExit = false;
+    if (exitSubmitBtn) {
+      exitSubmitBtn.disabled = false;
+      exitSubmitBtn.removeAttribute("aria-busy");
+      exitSubmitBtn.innerHTML = originalExitBtnHtml;
+      refreshIconsIn(exitSubmitBtn);
+    }
+    if (exitClearBtn) exitClearBtn.disabled = false;
+    if (exitAddItemBtn) exitAddItemBtn.disabled = false;
   }
-
-  const folioNum = getNextFolio(State.salidas);
-  const id = `SAL-${folioNum}`;
-
-  State.salidas.push({ id, date, warehouse: whGlobal, pve, items: [...currentExitItems], client, carrier, carrierGuide, carrierGuideName, shippingCost, seller, channel, mastershop, facturaElectronica, ean, notes, ventaNum });
-  invalidateInventoryCache();
-  State.save(['salidas']);
-  updateSummaryWidget();
-  resetStockExitForm();
-  showCustomAlert(`✅ Salida ${id} procesada con éxito.`);
 });
 
 document.getElementById("btn-mastershop-toggle").addEventListener("click", function() {
@@ -4796,143 +5071,189 @@ document.getElementById("form-import-general-xls").addEventListener("submit", (e
     return;
   }
 
+  const importBtn = e.target.querySelector('button[type="submit"]');
+  const origImportBtnHtml = importBtn ? importBtn.innerHTML : "";
+  if (importBtn) importBtn.disabled = true;
+
   const reader = new FileReader();
-  reader.onload = function(evt) {
-    const data = new Uint8Array(evt.target.result);
-    const workbook = XLSX.read(data, { type: 'array' });
-    const sheetName = workbook.SheetNames[0];
-    const json = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName]);
+  reader.onload = async function(evt) {
+    try {
+      const data = new Uint8Array(evt.target.result);
+      const workbook = XLSX.read(data, { type: 'array' });
+      const sheetName = workbook.SheetNames[0];
+      const json = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName]);
 
-    let successCount = 0;
+      let successCount = 0;
 
-    if (type === "ingreso") {
-      // Agrupar filas por fecha/bodega/observaciones/condición para meterlas en un solo documento de ingreso si coinciden
-      const docs = {};
-      let hasError = false;
+      if (type === "ingreso") {
+        // Agrupar filas por fecha/bodega/observaciones/condición para meterlas en un solo documento de ingreso si coinciden
+        const docs = {};
+        let hasError = false;
 
-      for (let i = 0; i < json.length; i++) {
-        const row = json[i];
-        const date = row["Fecha (AAAA-MM-DD)"] || new Date().toISOString().split("T")[0];
-        const wh = row["Bodega"] || "Bodega";
-        const cond = row["Condicion"] || "Nuevo";
-        const obs = row["Observaciones"] || "Importación XLS masiva";
-        const sku = String(row["SKU"] || "").trim();
-        const qty = parseInt(row["Cantidad"] || 0);
+        for (let i = 0; i < json.length; i++) {
+          const row = json[i];
+          const date = row["Fecha (AAAA-MM-DD)"] || new Date().toISOString().split("T")[0];
+          const wh = row["Bodega"] || "Bodega";
+          const cond = row["Condicion"] || "Nuevo";
+          const obs = row["Observaciones"] || "Importación XLS masiva";
+          const sku = String(row["SKU"] || "").trim();
+          const qty = parseInt(row["Cantidad"] || 0);
 
-        const serialsStr = row["Seriales"] || "";
-        let serialsList = [];
-        if (serialsStr) {
-          serialsList = String(serialsStr).split(/[\n,]+/).map(s => s.trim()).filter(s => s);
-        }
-
-        if (sku && qty > 0) {
-          const p = State.products.find(prod => prod.sku === sku);
-          if (p) {
-            if (p.category === "ME" && serialsList.length !== qty) {
-              showCustomAlert(`❌ Error en fila ${i + 2} (SKU ${sku}): La cantidad de ingresos es ${qty} pero se ingresaron ${serialsList.length} seriales.`);
-              hasError = true;
-              break;
-            }
-            const key = `${date}_${wh}_${cond}_${obs}`;
-            if (!docs[key]) {
-              docs[key] = { date, warehouse: wh, condition: cond, notes: obs, items: [] };
-            }
-            docs[key].items.push({ sku: p.sku, name: p.name, category: p.category, qty, serials: serialsList });
-            successCount++;
+          const serialsStr = row["Seriales"] || "";
+          let serialsList = [];
+          if (serialsStr) {
+            serialsList = String(serialsStr).split(/[\n,]+/).map(s => s.trim()).filter(s => s);
           }
-        }
-      }
 
-      if (hasError) return;
-
-      // Guardar documentos de ingreso creados masivamente
-      Object.values(docs).forEach(doc => {
-        const folioNum = getNextFolio(State.ingresos);
-        doc.id = `ING-XLS-${folioNum}`;
-        State.ingresos.push(doc);
-      });
-
-    } else {
-      // Salidas
-      const docs = {};
-      let hasError = false;
-
-      for (let i = 0; i < json.length; i++) {
-        const row = json[i];
-        const date = row["Fecha (AAAA-MM-DD)"] || new Date().toISOString().split("T")[0];
-        const wh = row["Bodega"] || "Bodega";
-        const pve = row["Punto_de_Venta"] || "Local";
-        const sku = String(row["SKU"] || "").trim();
-        const qty = parseInt(row["Cantidad"] || 0);
-        const price = parseFloat(row["Valor_Venta"] || 0);
-
-        const client = row["Cliente"] || "";
-        const carrier = row["Transportadora"] || "";
-        const shippingCost = parseFloat(row["Valor_Envio"] || 0);
-        const seller = row["Vendedor"] || "";
-        const channel = row["Canal_Ventas"] || "";
-
-        const serialsStr = row["Seriales"] || "";
-        let serialsList = [];
-        if (serialsStr) {
-          serialsList = String(serialsStr).split(/[\n,]+/).map(s => s.trim()).filter(s => s);
-        }
-
-        if (sku && qty > 0) {
-          const p = State.products.find(prod => prod.sku === sku);
-          if (p) {
-            if (p.category === "ME" && serialsList.length !== qty) {
-              showCustomAlert(`❌ Error en fila ${i + 2} (SKU ${sku}): La cantidad de egresos es ${qty} pero se ingresaron ${serialsList.length} seriales.`);
-              hasError = true;
-              break;
-            }
-            if (p.category === "ME") {
-              const availableSerials = getAvailableSerials(p.sku, wh);
-              const missing = serialsList.filter(s => !availableSerials.includes(s));
-              if (missing.length > 0) {
-                showCustomAlert(`❌ Error en fila ${i + 2} (SKU ${sku}): Los seriales (${missing.join(", ")}) no están disponibles en la bodega ${wh}.`);
+          if (sku && qty > 0) {
+            const p = State.products.find(prod => prod.sku === sku);
+            if (p) {
+              if (p.category === "ME" && serialsList.length !== qty) {
+                showCustomAlert(`❌ Error en fila ${i + 2} (SKU ${sku}): La cantidad de ingresos es ${qty} pero se ingresaron ${serialsList.length} seriales.`);
                 hasError = true;
                 break;
               }
+              const key = `${date}_${wh}_${cond}_${obs}`;
+              if (!docs[key]) {
+                docs[key] = { date, warehouse: wh, condition: cond, notes: obs, items: [] };
+              }
+              docs[key].items.push({ sku: p.sku, name: p.name, category: p.category, qty, serials: serialsList });
+              successCount++;
             }
-            const key = `${date}_${wh}_${pve}_${client}_${carrier}`;
-            if (!docs[key]) {
-              docs[key] = {
-                date, warehouse: wh, pve, client, carrier, shippingCost, seller, channel,
-                items: [], ean: ""
-              };
-            }
-            docs[key].items.push({ sku: p.sku, name: p.name, category: p.category, qty, price, serials: serialsList });
-            successCount++;
           }
         }
-      }
 
-      if (hasError) return;
+        if (hasError) return;
 
-      // Guardar
-      Object.values(docs).forEach(doc => {
-        const folioNum = getNextFolio(State.salidas);
-        doc.id = `SAL-XLS-${folioNum}`;
-        // Llenar EAN concatenados
-        doc.ean = doc.items.map(item => {
-          if (item.category === "ME" && item.serials && item.serials.length > 0) {
-            return item.serials.join(", ");
+        Object.values(docs).forEach(doc => {
+          const folioNum = getNextFolio(State.ingresos);
+          doc.id = `ING-XLS-${folioNum}`;
+          State.ingresos.push(doc);
+        });
+
+        if (successCount > 0) {
+          State.save();
+          updateSummaryWidget();
+          fileInput.value = "";
+          showCustomAlert(`Importación masiva completada. ${successCount} registros de fila procesados.`);
+        } else {
+          showCustomAlert("No se encontraron registros de fila válidos.");
+        }
+      } else {
+        // Salidas (transaccional y con consecutivo atómico SAL-XLS en servidor)
+        const docs = {};
+        let hasError = false;
+
+        for (let i = 0; i < json.length; i++) {
+          const row = json[i];
+          const date = row["Fecha (AAAA-MM-DD)"] || new Date().toISOString().split("T")[0];
+          const wh = row["Bodega"] || "Bodega";
+          const pve = row["Punto_de_Venta"] || "Local";
+          const sku = String(row["SKU"] || "").trim();
+          const qty = parseInt(row["Cantidad"] || 0);
+          const price = parseFloat(row["Valor_Venta"] || 0);
+
+          const client = row["Cliente"] || "";
+          const carrier = row["Transportadora"] || "";
+          const shippingCost = parseFloat(row["Valor_Envio"] || 0);
+          const seller = row["Vendedor"] || "";
+          const channel = row["Canal_Ventas"] || "";
+
+          const serialsStr = row["Seriales"] || "";
+          let serialsList = [];
+          if (serialsStr) {
+            serialsList = String(serialsStr).split(/[\n,]+/).map(s => s.trim()).filter(s => s);
           }
-          const p = State.products.find(prod => prod.sku === item.sku);
-          return p ? p.barcode : "";
-        }).join(", ");
-        State.salidas.push(doc);
-      });
-    }
 
-    if (successCount > 0) {
-      State.save();
-      updateSummaryWidget();
-      fileInput.value = "";
-      showCustomAlert(`Importación masiva completada. ${successCount} registros de fila procesados.`);
-    } else {
-      showCustomAlert("No se encontraron registros de fila válidos.");
+          if (sku && qty > 0) {
+            const p = State.products.find(prod => prod.sku === sku);
+            if (p) {
+              if (p.category === "ME" && serialsList.length !== qty) {
+                showCustomAlert(`❌ Error en fila ${i + 2} (SKU ${sku}): La cantidad de egresos es ${qty} pero se ingresaron ${serialsList.length} seriales.`);
+                hasError = true;
+                break;
+              }
+              if (p.category === "ME") {
+                const availableSerials = getAvailableSerials(p.sku, wh);
+                const missing = serialsList.filter(s => !availableSerials.includes(s));
+                if (missing.length > 0) {
+                  showCustomAlert(`❌ Error en fila ${i + 2} (SKU ${sku}): Los seriales (${missing.join(", ")}) no están disponibles en la bodega ${wh}.`);
+                  hasError = true;
+                  break;
+                }
+              }
+              const key = `${date}_${wh}_${pve}_${client}_${carrier}`;
+              if (!docs[key]) {
+                docs[key] = {
+                  date, warehouse: wh, pve, client, carrier, shippingCost, seller, channel,
+                  items: [], ean: ""
+                };
+              }
+              docs[key].items.push({ sku: p.sku, name: p.name, category: p.category, qty, price, serials: serialsList });
+              successCount++;
+            }
+          }
+        }
+
+        if (hasError) return;
+
+        const groupedSalidas = Object.values(docs);
+        if (groupedSalidas.length === 0 || successCount === 0) {
+          showCustomAlert("No se encontraron registros de fila válidos.");
+          return;
+        }
+
+        _activeTransactionalWrites++;
+        try {
+          for (const doc of groupedSalidas) {
+            doc.ean = doc.items.map(item => {
+              if (item.category === "ME" && item.serials && item.serials.length > 0) {
+                return item.serials.join(", ");
+              }
+              const p = State.products.find(prod => prod.sku === item.sku);
+              return p ? p.barcode : "";
+            }).join(", ");
+
+            const idemKey = generateIdempotencyKey();
+            const res = await fetch("/api/salidas/create-atomic", {
+              method: "POST",
+              credentials: "same-origin",
+              headers: {
+                "Content-Type": "application/json",
+                "X-Idempotency-Key": idemKey
+              },
+              body: JSON.stringify({
+                idempotency_key: idemKey,
+                series: "SAL-XLS",
+                salida: doc
+              })
+            });
+            const resData = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              showCustomAlert(resData.error || "Error en importación masiva de salidas.", "error");
+              return;
+            }
+            upsertStateRecord("salidas", resData.salida, "id");
+          }
+        } finally {
+          _activeTransactionalWrites = Math.max(0, _activeTransactionalWrites - 1);
+        }
+
+        updateSummaryWidget();
+        fileInput.value = "";
+        showCustomAlert(`Importación masiva completada. ${successCount} registros de fila procesados.`);
+      }
+    } finally {
+      if (importBtn) {
+        importBtn.disabled = false;
+        importBtn.innerHTML = origImportBtnHtml;
+      }
+    }
+  };
+  reader.onerror = function() {
+    if (importBtn) {
+      importBtn.disabled = false;
+      importBtn.innerHTML = origImportBtnHtml;
     }
   };
   reader.readAsArrayBuffer(file);
@@ -5593,21 +5914,37 @@ function renderDocumentsHistory() {
       }
 
       if (await showCustomConfirm(confirmMsg)) {
-        if (type === "Ingreso") {
-          State.ingresos = State.ingresos.filter(d => d.id !== id);
-        } else if (type === "Salida") {
-          State.salidas = State.salidas.filter(d => d.id !== id);
-        } else if (type === "Traslado") {
-          State.traslados = State.traslados.filter(d => d.id !== id);
-        } else if (type === "Reserva") {
-          State.reservas = State.reservas.filter(d => d.id !== id);
-        } else if (type === "Rótulo" || type === "Rotulo") {
-          State.rotulos = State.rotulos.filter(d => d.id !== id);
-        } else if (type === "Facturación" || type === "Facturacion") {
-          State.facturacion = State.facturacion.filter(d => d.id !== id);
+        if (type === "Facturación" || type === "Facturacion" || type === "Salida") {
+          const endpoint = (type === "Salida") ? "salidas" : "facturacion";
+          try {
+            const delRes = await fetch(`/api/${endpoint}/${encodeURIComponent(id)}`, {
+              method: "DELETE",
+              credentials: "same-origin"
+            });
+            if (!delRes.ok) {
+              const errJson = await delRes.json().catch(() => ({}));
+              showCustomAlert(errJson.error || "No fue posible eliminar el documento en el servidor.", "error");
+              return;
+            }
+            removeStateRecord(endpoint, id, "id");
+          } catch (delErr) {
+            console.error("Error eliminando documento:", delErr);
+            showCustomAlert("Error de red al intentar eliminar el documento.", "error");
+            return;
+          }
+        } else {
+          if (type === "Ingreso") {
+            State.ingresos = State.ingresos.filter(d => d.id !== id);
+          } else if (type === "Traslado") {
+            State.traslados = State.traslados.filter(d => d.id !== id);
+          } else if (type === "Reserva") {
+            State.reservas = State.reservas.filter(d => d.id !== id);
+          } else if (type === "Rótulo" || type === "Rotulo") {
+            State.rotulos = State.rotulos.filter(d => d.id !== id);
+          }
+          invalidateInventoryCache();
+          State.save();
         }
-        invalidateInventoryCache();
-        State.save();
         updateSummaryWidget();
         renderDocumentsHistory();
       }
@@ -6460,7 +6797,11 @@ function openReservaCancelModal(index) {
   lucide.createIcons();
 }
 
+let _isSubmittingReservaShip = false;
+let _currentReservaShipIdempotencyKey = null;
+
 function openReservaShipModal(index) {
+  _currentReservaShipIdempotencyKey = generateIdempotencyKey();
   const modal = document.getElementById("modal-reserva-ship");
   document.getElementById("reserva-ship-idx").value = index;
   
@@ -6656,10 +6997,12 @@ function openReservaShipModal(index) {
     document.getElementById("modal-reserva-ship").classList.add("hidden");
   };
 
-  // Submit procesar envío y archivar
-  document.getElementById("form-reserva-ship").addEventListener("submit", (e) => {
+  // Submit procesar envío y archivar (Atómico en servidor: Reserva + Salida de Inventario)
+  document.getElementById("form-reserva-ship").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const idx = parseInt(document.getElementById("reserva-ship-idx").value);
+    if (_isSubmittingReservaShip) return;
+
+    const idx = parseInt(document.getElementById("reserva-ship-idx").value, 10);
     const date = document.getElementById("reserva-ship-date").value;
     const ean = document.getElementById("reserva-ship-ean").value.trim();
     const invoice = document.getElementById("reserva-ship-invoice").value.trim();
@@ -6677,7 +7020,6 @@ function openReservaShipModal(index) {
 
       if (isMe) {
         serialsList = [ean];
-        // Encontrar en qué bodega está el serial asignado
         for (const w of State.warehouses) {
           if (getAvailableSerials(res.sku, w).includes(ean)) {
             sourceWarehouse = w;
@@ -6685,7 +7027,7 @@ function openReservaShipModal(index) {
           }
         }
       } else {
-        sourceWarehouse = ean; // En este caso, el valor es el nombre de la bodega elegida
+        sourceWarehouse = ean;
       }
 
       if (!sourceWarehouse) {
@@ -6693,21 +7035,24 @@ function openReservaShipModal(index) {
         return;
       }
 
-      res.archived = true;
-      res.shipDate = date;
-      res.shipEan = isMe ? ean : (p ? p.barcode : "");
-      res.shipInvoice = invoice;
-      res.shipPayMethod = payMethod;
-      res.shipPayAmount = payAmount;
+      if (!_currentReservaShipIdempotencyKey) {
+        _currentReservaShipIdempotencyKey = generateIdempotencyKey();
+      }
 
-      // Crear transacción de salida (SAL) para descontar stock
-      const folioNum = getNextFolio(State.salidas);
-      const salidaId = `SAL-${folioNum}`;
-      
+      const shipFormEl = document.getElementById("form-reserva-ship");
+      const shipSubmitBtn = shipFormEl ? shipFormEl.querySelector('button[type="submit"]') : null;
+      const origBtnHtml = shipSubmitBtn ? shipSubmitBtn.innerHTML : "";
+
+      _isSubmittingReservaShip = true;
+      _activeTransactionalWrites++;
+      if (shipSubmitBtn) {
+        shipSubmitBtn.disabled = true;
+        shipSubmitBtn.innerHTML = "Procesando despacho...";
+      }
+
+      const shipEanVal = isMe ? ean : (p ? p.barcode : "");
       const clientStr = `Nombre: ${res.name.toUpperCase()} | Cédula: ${res.idCard} | Contacto: ${res.phone}`;
-      
-      State.salidas.push({
-        id: salidaId,
+      const salidaPayload = {
         date: date,
         warehouse: sourceWarehouse,
         pve: "Reserva",
@@ -6728,15 +7073,77 @@ function openReservaShipModal(index) {
         channel: "Reservas",
         mastershop: "No",
         facturaElectronica: "No",
-        ean: isMe ? ean : (p ? p.barcode : ""),
+        ean: shipEanVal,
         notes: `Despacho de Reserva ${res.id}. Factura: ${invoice}`
-      });
+      };
 
-      State.save();
-      document.getElementById("modal-reserva-ship").classList.add("hidden");
-      renderReservasTable();
-      updateSummaryWidget();
-      showCustomAlert(`✅ Reserva archivada y Salida ${salidaId} generada con éxito.`);
+      try {
+        const apiRes = await fetch("/api/salidas/create-atomic", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Idempotency-Key": _currentReservaShipIdempotencyKey
+          },
+          body: JSON.stringify({
+            idempotency_key: _currentReservaShipIdempotencyKey,
+            salida: salidaPayload,
+            reserva_update: {
+              id: res.id,
+              shipDate: date,
+              shipEan: shipEanVal,
+              shipInvoice: invoice,
+              shipPayMethod: payMethod,
+              shipPayAmount: payAmount
+            }
+          })
+        });
+
+        const resJson = await apiRes.json().catch(() => ({}));
+        if (!apiRes.ok) {
+          if (apiRes.status === 409) {
+            _currentReservaShipIdempotencyKey = generateIdempotencyKey();
+            fetchInitialState(false);
+          }
+          showCustomAlert(resJson.error || "No se pudo procesar el despacho de la reserva.", "error");
+          return;
+        }
+
+        const savedSalida = resJson.salida;
+        const savedReserva = resJson.reserva || {
+          ...res,
+          archived: true,
+          shipDate: date,
+          shipEan: shipEanVal,
+          shipInvoice: invoice,
+          shipPayMethod: payMethod,
+          shipPayAmount: payAmount,
+          salidaId: savedSalida.id
+        };
+        const liveReserva = { ...savedReserva };
+        if (liveReserva.receipt === "__LAZY_IMAGE__" && res.receipt) {
+          liveReserva.receipt = res.receipt;
+        }
+
+        upsertStateRecord("salidas", savedSalida, "id");
+        upsertStateRecord("reservas", liveReserva, "id", savedReserva);
+
+        _currentReservaShipIdempotencyKey = null;
+        document.getElementById("modal-reserva-ship").classList.add("hidden");
+        renderReservasTable();
+        updateSummaryWidget();
+        showCustomAlert(`✅ Reserva archivada y Salida ${savedSalida.id} generada con éxito.`);
+      } catch (err) {
+        console.error("Error al despachar reserva:", err);
+        showCustomAlert("Error de conexión al despachar la reserva. Puede reintentar sin duplicar la salida.", "error");
+      } finally {
+        _activeTransactionalWrites = Math.max(0, _activeTransactionalWrites - 1);
+        _isSubmittingReservaShip = false;
+        if (shipSubmitBtn) {
+          shipSubmitBtn.disabled = false;
+          shipSubmitBtn.innerHTML = origBtnHtml;
+        }
+      }
     }
   });
 
@@ -9287,6 +9694,39 @@ let currentFacturaType = "Cotización";
 let facturacionItems = [];
 let editingFacturaId = null;
 let isViewingFacturaReadOnly = false;
+let currentFacturaIdempotencyKey = generateIdempotencyKey();
+let _facturaPreviewReqSeq = 0;
+
+async function refreshFacturaConsecutivoPreview(docType = currentFacturaType) {
+  if (editingFacturaId || isViewingFacturaReadOnly) return;
+  const reqSeq = ++_facturaPreviewReqSeq;
+  try {
+    const res = await fetch(`/api/facturacion/next-preview?docType=${encodeURIComponent(docType)}`, {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store"
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (
+      reqSeq !== _facturaPreviewReqSeq ||
+      editingFacturaId ||
+      isViewingFacturaReadOnly ||
+      currentFacturaType !== docType ||
+      !data ||
+      !data.nextId
+    ) {
+      return;
+    }
+    const consecSpan = document.getElementById("facturacion-consecutivo");
+    if (consecSpan && consecSpan.textContent !== data.nextId) {
+      consecSpan.textContent = data.nextId;
+      updatePrintTemplate();
+    }
+  } catch (e) {
+    // Fallback silencioso al estimador local si no hay red momentáneamente
+  }
+}
 
 const GARANTIA_NOTA_TEXT = `*1 AÑO DE GARANTÍA POR DEFECTOS DE FÁBRICA 
 
@@ -9366,6 +9806,7 @@ function setFacturacionFormReadOnly(readOnly) {
 
 function resetFacturacionForm() {
   editingFacturaId = null;
+  currentFacturaIdempotencyKey = generateIdempotencyKey();
   setFacturacionFormReadOnly(false);
   facturacionItems = [{
     rowType: "catalog",
@@ -9376,11 +9817,21 @@ function resetFacturacionForm() {
   }];
   const formEl = document.getElementById("form-facturacion");
   if (formEl) formEl.reset();
+  const searchHistoryEl = document.getElementById("facturacion-search-history");
+  if (searchHistoryEl) searchHistoryEl.value = "";
+  const searchResultsEl = document.getElementById("facturacion-search-results");
+  if (searchResultsEl) searchResultsEl.classList.add("hidden");
   const ciudadSelect = document.getElementById("facturacion-ciudad");
   if (ciudadSelect) {
     ciudadSelect.innerHTML = '<option value="">Seleccione Ciudad...</option>';
     ciudadSelect.disabled = true;
   }
+  const obsTextarea = document.getElementById("facturacion-observaciones");
+  if (obsTextarea) obsTextarea.value = "";
+  ["facturacion-toggle-garantia", "facturacion-toggle-fe", "facturacion-toggle-retencion", "facturacion-toggle-envio", "facturacion-toggle-custom-prod"].forEach(tid => {
+    const tEl = document.getElementById(tid);
+    if (tEl) tEl.checked = false;
+  });
   const retContainer = document.getElementById("container-facturacion-retencion");
   if (retContainer) retContainer.style.display = "none";
   const fechaInput = document.getElementById("facturacion-fecha");
@@ -9389,8 +9840,12 @@ function resetFacturacionForm() {
   const btnDeleteDoc = document.getElementById("btn-delete-factura-doc");
   const btnCancelEdit = document.getElementById("btn-cancel-edit-factura");
   const btnExportar = document.getElementById("btn-export-factura");
-  if (btnDeleteDoc) btnDeleteDoc.classList.add("hidden");
+  if (btnDeleteDoc) {
+    btnDeleteDoc.disabled = false;
+    btnDeleteDoc.classList.add("hidden");
+  }
   if (btnCancelEdit) {
+    btnCancelEdit.disabled = false;
     btnCancelEdit.classList.add("hidden");
     btnCancelEdit.innerHTML = `<i data-lucide="x-circle"></i> Nuevo / Cancelar`;
   }
@@ -9763,19 +10218,35 @@ function initFacturacionModule() {
   if (btnDeleteDoc && !btnDeleteDoc.dataset.bound) {
     btnDeleteDoc.dataset.bound = "true";
     btnDeleteDoc.addEventListener("click", async () => {
-      if (!editingFacturaId) return;
+      if (!editingFacturaId || isExportingFactura) return;
       if (!State.activeUser || State.activeUser.role !== "Administrador") {
         showCustomAlert("Solo un usuario con rol Administrador puede modificar o eliminar una Cotización, Pre-Factura o Factura.", "error");
         return;
       }
       const idToDelete = editingFacturaId;
       if (await showCustomConfirm(`¿Está seguro de eliminar el documento ${idToDelete} de forma permanente?`)) {
-        State.facturacion = State.facturacion.filter(d => d.id !== idToDelete);
-        State.save();
-        updateSummaryWidget();
-        renderDocumentsHistory();
-        resetFacturacionForm();
-        showCustomAlert(`Documento ${idToDelete} eliminado correctamente.`);
+        btnDeleteDoc.disabled = true;
+        try {
+          const delRes = await fetch(`/api/facturacion/${encodeURIComponent(idToDelete)}`, {
+            method: "DELETE",
+            credentials: "same-origin"
+          });
+          if (!delRes.ok) {
+            const errJson = await delRes.json().catch(() => ({}));
+            showCustomAlert(errJson.error || "No fue posible eliminar el documento en el servidor.", "error");
+            return;
+          }
+          removeStateRecord("facturacion", idToDelete, "id");
+          updateSummaryWidget();
+          renderDocumentsHistory();
+          resetFacturacionForm();
+          showCustomAlert(`Documento ${idToDelete} eliminado correctamente.`);
+        } catch (err) {
+          console.error("Error eliminando factura:", err);
+          showCustomAlert("Error de conexión al eliminar el documento.", "error");
+        } finally {
+          btnDeleteDoc.disabled = false;
+        }
       }
     });
   }
@@ -9906,22 +10377,27 @@ function isMeOrAccesoriosProductDesc(desc) {
 }
 
 function getNextFacturaConsecutivo(docType) {
-  const filtered = State.facturacion.filter(f => f.docType === docType);
+  const prefix = docType === "Cotización" ? "COT" : (docType === "Pre-Factura" ? "PRE" : "FAC");
+  const prefixTag = `${prefix}-`;
   let maxNum = 1000;
-  if (filtered.length > 0) {
-    const nums = filtered.map(f => {
-      const parts = String(f.id || "").split('-');
-      return parts.length > 1 ? parseInt(parts[1], 10) || 0 : 0;
-    });
-    maxNum = Math.max(1000, ...nums);
+  const list = Array.isArray(State.facturacion) ? State.facturacion : [];
+  for (let i = 0; i < list.length; i++) {
+    const f = list[i];
+    if (!f) continue;
+    const fid = String(f.id || "").trim().toUpperCase();
+    if (f.docType === docType || fid.startsWith(prefixTag)) {
+      const parts = fid.split("-");
+      const num = parts.length > 1 ? (parseInt(parts[parts.length - 1], 10) || 0) : 0;
+      if (num > maxNum) maxNum = num;
+    }
   }
   const nextNum = maxNum + 1;
-  const prefix = docType === "Cotización" ? "COT" : (docType === "Pre-Factura" ? "PRE" : "FAC");
   return `${prefix}-${String(nextNum).padStart(4, "0")}`;
 }
 
 document.querySelectorAll(".btn-doc-type").forEach(btn => {
   btn.addEventListener("click", function() {
+    if (isExportingFactura) return;
     const selectedType = this.getAttribute("data-type");
     if (isViewingFacturaReadOnly) {
       resetFacturacionForm();
@@ -9941,6 +10417,9 @@ document.querySelectorAll(".btn-doc-type").forEach(btn => {
     });
     this.classList.remove("btn-secondary");
     this.classList.add("btn-primary");
+    if (!editingFacturaId && currentFacturaType !== selectedType) {
+      currentFacturaIdempotencyKey = generateIdempotencyKey();
+    }
     currentFacturaType = selectedType;
     updateFacturacionHeader();
     renderFacturacionItems();
@@ -9974,6 +10453,9 @@ function updateFacturacionHeader() {
   }
 
   updatePrintTemplate();
+  if (!editingFacturaId && !isViewingFacturaReadOnly) {
+    refreshFacturaConsecutivoPreview(currentFacturaType);
+  }
 }
 
 document.getElementById("btn-add-factura-row").addEventListener("click", () => {
@@ -10545,7 +11027,7 @@ let isExportingFactura = false;
 
 document.getElementById("form-facturacion").addEventListener("submit", async function(e) {
   e.preventDefault();
-  if (isExportingFactura) return;
+  if (isExportingFactura || isViewingFacturaReadOnly) return;
   
   if (facturacionItems.length === 0) {
     showCustomAlert("Debe agregar al menos un ítem al documento.");
@@ -10564,9 +11046,9 @@ document.getElementById("form-facturacion").addEventListener("submit", async fun
     return;
   }
 
-  const consecElement = editingFacturaId || document.getElementById("facturacion-consecutivo").textContent;
-  const existingIndex = State.facturacion.findIndex(f => f.id === consecElement);
-  const isEditingExisting = existingIndex !== -1;
+  // IMPORTANTE: La edición SOLO ocurre cuando editingFacturaId fue cargado explícitamente por un Administrador.
+  // Jamás se infiere edición buscando el consecutivo del DOM en State.facturacion (evita colisiones entre usuarios).
+  const isEditingExisting = Boolean(editingFacturaId);
 
   if (isEditingExisting && (!State.activeUser || State.activeUser.role !== "Administrador")) {
     showCustomAlert("Solo un usuario con rol Administrador puede modificar o eliminar una Cotización, Pre-Factura o Factura.", "error");
@@ -10582,24 +11064,30 @@ document.getElementById("form-facturacion").addEventListener("submit", async fun
   }
 
   const btnExportar = document.getElementById("btn-export-factura");
+  const btnDeleteDoc = document.getElementById("btn-delete-factura-doc");
+  const btnCancelEdit = document.getElementById("btn-cancel-edit-factura");
+  const prevBtnHtml = btnExportar ? btnExportar.innerHTML : "";
+
   isExportingFactura = true;
-  btnExportar.disabled = true;
-  btnExportar.innerHTML = `<svg class="spin" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg> Generando PDF...`;
-  
-  updatePrintTemplate();
-  
+  _activeTransactionalWrites++;
+  if (btnExportar) {
+    btnExportar.disabled = true;
+    btnExportar.setAttribute("aria-busy", "true");
+    btnExportar.innerHTML = `<svg class="spin" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg> Guardando y generando PDF...`;
+  }
+  if (btnDeleteDoc) btnDeleteDoc.disabled = true;
+  if (btnCancelEdit) btnCancelEdit.disabled = true;
+
   const docTypeSaved = currentFacturaType;
   const fecha = document.getElementById("facturacion-fecha").value;
   const nombre = document.getElementById("facturacion-nombre").value.trim().toUpperCase();
-  const filename = `${docTypeSaved}_${consecElement}_${nombre}.pdf`;
-  
+
   let totalPagar = 0;
   facturacionItems.forEach(item => {
     totalPagar += item.qty * (item.unitPrice - item.discount);
   });
-  
-  const nuevoDoc = {
-    id: consecElement,
+
+  const baseDocPayload = {
     date: fecha,
     docType: docTypeSaved,
     client: nombre,
@@ -10623,32 +11111,105 @@ document.getElementById("form-facturacion").addEventListener("submit", async fun
     total: totalPagar
   };
 
-  if (isEditingExisting) {
-    State.facturacion[existingIndex] = nuevoDoc;
-  } else {
-    State.facturacion.push(nuevoDoc);
-  }
-  State.save(['facturacion']);
-
-  const docsMod = document.getElementById("module-documentos");
-  if (docsMod && !docsMod.classList.contains("hidden")) {
-    renderDocumentsHistory();
-  }
-
+  let persistedSuccess = false;
   try {
-    await exportFacturaVectorPDF(nuevoDoc, filename);
-    resetFacturacionForm();
+    let savedDoc = null;
+
     if (isEditingExisting) {
-      showCustomAlert(`✅ ${docTypeSaved} ${consecElement} actualizada y exportada como PDF con éxito.`);
+      const existingPrev = State.facturacion.find(f => f && f.id === editingFacturaId) || {};
+      const editPayload = {
+        ...existingPrev,
+        ...baseDocPayload,
+        id: editingFacturaId,
+        _isEdit: true
+      };
+      const res = await fetch(`/api/facturacion/${encodeURIComponent(editingFacturaId)}`, {
+        method: "PUT",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(editPayload)
+      });
+      const resData = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showCustomAlert(resData.error || "No se pudo actualizar el documento en el servidor.", "error");
+        return;
+      }
+      const { _isEdit, ...cleanSaved } = editPayload;
+      savedDoc = cleanSaved;
     } else {
-      showCustomAlert(`✅ ${docTypeSaved} ${consecElement} registrada y exportada como PDF con éxito.`);
+      if (!currentFacturaIdempotencyKey) {
+        currentFacturaIdempotencyKey = generateIdempotencyKey();
+      }
+      const res = await fetch("/api/facturacion/create", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Idempotency-Key": currentFacturaIdempotencyKey
+        },
+        body: JSON.stringify({
+          idempotency_key: currentFacturaIdempotencyKey,
+          document: baseDocPayload
+        })
+      });
+      const resData = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 409) {
+          currentFacturaIdempotencyKey = generateIdempotencyKey();
+          await fetchInitialState(false);
+          refreshFacturaConsecutivoPreview(currentFacturaType);
+        }
+        showCustomAlert(resData.error || "No fue posible registrar el documento. Intente nuevamente.", "error");
+        return;
+      }
+      savedDoc = resData.document || { ...baseDocPayload, id: resData.id };
     }
-  } catch (err) {
-    console.error(err);
-    resetFacturacionForm();
-    showCustomAlert("⚠️ El documento se guardó en el historial, pero ocurrió un error al exportar el PDF. Puede re-exportarlo desde el Historial.");
+
+    persistedSuccess = true;
+    const assignedConsec = savedDoc.id;
+    const consecEl = document.getElementById("facturacion-consecutivo");
+    if (consecEl) consecEl.textContent = assignedConsec;
+    updatePrintTemplate();
+
+    upsertStateRecord("facturacion", savedDoc, "id");
+
+    const docsMod = document.getElementById("module-documentos");
+    if (docsMod && !docsMod.classList.contains("hidden")) {
+      renderDocumentsHistory();
+    }
+
+    const filename = `${savedDoc.docType || docTypeSaved}_${assignedConsec}_${savedDoc.client || nombre}.pdf`;
+    try {
+      await exportFacturaVectorPDF(savedDoc, filename);
+      resetFacturacionForm();
+      if (isEditingExisting) {
+        showCustomAlert(`✅ ${docTypeSaved} ${assignedConsec} actualizada y exportada como PDF con éxito.`);
+      } else {
+        showCustomAlert(`✅ ${docTypeSaved} ${assignedConsec} registrada y exportada como PDF con éxito.`);
+      }
+    } catch (pdfErr) {
+      console.error("Error exportando PDF:", pdfErr);
+      resetFacturacionForm();
+      showCustomAlert(`⚠️ El documento ${assignedConsec} quedó guardado correctamente en base de datos, pero ocurrió un error al descargar el PDF. Puede exportarlo desde Documentos Creados.`);
+    }
+  } catch (netErr) {
+    console.error("Error de red al guardar documento de facturación:", netErr);
+    showCustomAlert("Error de conexión con el servidor. El botón se ha reactivado; puede reintentar de forma segura sin riesgo de duplicar el documento.", "error");
   } finally {
+    _activeTransactionalWrites = Math.max(0, _activeTransactionalWrites - 1);
     isExportingFactura = false;
+    if (!persistedSuccess) {
+      if (btnExportar) {
+        btnExportar.disabled = false;
+        btnExportar.removeAttribute("aria-busy");
+        btnExportar.innerHTML = prevBtnHtml;
+        refreshIconsIn(btnExportar);
+      }
+      if (btnDeleteDoc) btnDeleteDoc.disabled = false;
+      if (btnCancelEdit) btnCancelEdit.disabled = false;
+    } else if (btnExportar) {
+      btnExportar.removeAttribute("aria-busy");
+    }
   }
 });
 
@@ -11989,6 +12550,64 @@ function openCustomProdPrompt(onConfirm, onCancel) {
 let _pendingVentaFacturaDraft = null;
 let _vfModalItems = [];
 let _isProcessingVentaFactura = false;
+let _currentVentaFacturaIdempotencyKey = null;
+let _vfPreviewReqSeq = 0;
+
+async function refreshVentaFacturaConsecutivoPreview() {
+  const reqSeq = ++_vfPreviewReqSeq;
+  try {
+    const res = await fetch(`/api/facturacion/next-preview?docType=${encodeURIComponent("Factura De Venta")}`, {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store"
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (reqSeq !== _vfPreviewReqSeq || _isProcessingVentaFactura || !data || !data.nextId) return;
+    const el = document.getElementById("vf-consecutivo");
+    if (el) el.textContent = data.nextId;
+  } catch (e) {}
+}
+
+function resetVentaFacturaModalState() {
+  _pendingVentaFacturaDraft = null;
+  _vfModalItems = [];
+  _currentVentaFacturaIdempotencyKey = null;
+
+  const modal = document.getElementById("modal-venta-factura");
+  if (modal) modal.classList.add("hidden");
+
+  const vfForm = document.getElementById("form-venta-factura");
+  if (vfForm) vfForm.reset();
+
+  const ciudadSelect = document.getElementById("vf-ciudad");
+  if (ciudadSelect) {
+    ciudadSelect.innerHTML = `<option value="">Seleccione Ciudad...</option>`;
+    ciudadSelect.disabled = true;
+  }
+
+  ["vf-toggle-garantia", "vf-toggle-fe", "vf-toggle-retencion", "vf-toggle-envio", "vf-toggle-custom-prod"].forEach(tid => {
+    const el = document.getElementById(tid);
+    if (el) el.checked = false;
+  });
+
+  const feWrap = document.getElementById("vf-fe-number-wrap");
+  if (feWrap) feWrap.classList.add("hidden");
+  const retWrap = document.getElementById("vf-retencion-wrap");
+  if (retWrap) retWrap.classList.add("hidden");
+
+  ["vf-fe-number", "vf-observaciones", "vf-nombre", "vf-nit", "vf-telefono", "vf-direccion", "vf-correo"].forEach(fid => {
+    const el = document.getElementById(fid);
+    if (el) el.value = "";
+  });
+
+  const tbody = document.querySelector("#table-vf-items tbody");
+  if (tbody) tbody.innerHTML = "";
+  ["vf-subtotal", "vf-descuento", "vf-total-pagar"].forEach(tid => {
+    const el = document.getElementById(tid);
+    if (el) el.textContent = "$ 0";
+  });
+}
 
 function syncVentaFacturaSpecialSwitches() {
   const toggleEnvio = document.getElementById("vf-toggle-envio");
@@ -12237,8 +12856,7 @@ function initVentaFacturaModalBindings() {
 
   const cancelAndReturnToVentas = () => {
     if (_isProcessingVentaFactura) return;
-    _pendingVentaFacturaDraft = null;
-    modal.classList.add("hidden");
+    resetVentaFacturaModalState();
     showCustomAlert("⚠️ La salida no fue procesada. Recuerde que no se puede realizar una venta de ME o Accesorios ME sin emitir su Factura de Venta.", "warning");
   };
 
@@ -12351,17 +12969,32 @@ function initVentaFacturaModalBindings() {
       return;
     }
 
+    const invalidDctoRow = _vfModalItems.find(it => it && (Number(it.discount) || 0) > (Number(it.unitPrice) || 0));
+    if (invalidDctoRow) {
+      showCustomAlert(`El valor de descuento no puede superar el valor unitario en "${invalidDctoRow.desc}".`, "warning");
+      return;
+    }
+
     const submitBtn = document.getElementById("btn-submit-venta-factura");
+    const cancelBtn = document.getElementById("btn-cancel-venta-factura");
+    const closeBtn = document.getElementById("btn-close-venta-factura");
+
     _isProcessingVentaFactura = true;
+    _activeTransactionalWrites++;
     if (submitBtn) {
       submitBtn.disabled = true;
+      submitBtn.setAttribute("aria-busy", "true");
       submitBtn.innerHTML = `<svg class="spin" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg> Emitiendo Factura y Venta...`;
     }
+    if (cancelBtn) cancelBtn.disabled = true;
+    if (closeBtn) closeBtn.disabled = true;
 
     try {
       const draft = _pendingVentaFacturaDraft;
-      const salId = `SAL-${getNextFolio(State.salidas)}`;
-      const facId = getNextFacturaConsecutivo("Factura De Venta");
+      const clonedDraftItems = (draft.items || []).map(it => ({
+        ...it,
+        serials: Array.isArray(it.serials) ? [...it.serials] : []
+      }));
 
       let totalFactura = 0;
       const facturaItems = _vfModalItems.map((it) => {
@@ -12370,8 +13003,8 @@ function initVentaFacturaModalBindings() {
         const discount = Number(it.discount) || 0;
         const rowType = it.rowType || "sale";
         totalFactura += qty * (unitPrice - discount);
-        if (rowType === "sale" && typeof it.saleIndex === "number" && draft.items[it.saleIndex]) {
-          draft.items[it.saleIndex].price = Math.max(0, unitPrice - discount);
+        if (rowType === "sale" && typeof it.saleIndex === "number" && clonedDraftItems[it.saleIndex]) {
+          clonedDraftItems[it.saleIndex].price = Math.max(0, unitPrice - discount);
         }
         return {
           rowType: rowType === "sale" ? "catalog" : rowType,
@@ -12384,12 +13017,11 @@ function initVentaFacturaModalBindings() {
 
       const updatedClientSummary = `Nombre: ${nombre} | Cédula: ${nit} | Contacto: ${telefono}`;
 
-      const salidaDoc = {
-        id: salId,
+      const salidaPayload = {
         date: fecha,
         warehouse: draft.warehouse,
         pve: draft.pve,
-        items: draft.items,
+        items: clonedDraftItems,
         client: updatedClientSummary,
         carrier: draft.carrier,
         carrierGuide: draft.carrierGuide,
@@ -12401,15 +13033,12 @@ function initVentaFacturaModalBindings() {
         facturaElectronica: toggleFE && toggleFE.checked ? "Si" : draft.facturaElectronica,
         ean: draft.ean,
         notes: draft.notes,
-        ventaNum: draft.ventaNum,
-        facturaId: facId
+        ventaNum: draft.ventaNum
       };
 
-      const facturaDoc = {
-        id: facId,
+      const facturaPayload = {
         date: fecha,
         docType: "Factura De Venta",
-        salidaId: salId,
         client: nombre,
         nit: nit,
         direccion: direccion,
@@ -12422,29 +13051,82 @@ function initVentaFacturaModalBindings() {
         total: totalFactura
       };
 
-      const pdfFilename = `Factura De Venta_${facId}_${nombre}.pdf`;
-      await exportFacturaVectorPDF(facturaDoc, pdfFilename);
+      if (!_currentVentaFacturaIdempotencyKey) {
+        _currentVentaFacturaIdempotencyKey = generateIdempotencyKey();
+      }
 
-      State.salidas.push(salidaDoc);
-      State.facturacion.push(facturaDoc);
-      invalidateInventoryCache();
-      State.save(['salidas', 'facturacion']);
+      const res = await fetch("/api/salidas/create-atomic", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Idempotency-Key": _currentVentaFacturaIdempotencyKey
+        },
+        body: JSON.stringify({
+          idempotency_key: _currentVentaFacturaIdempotencyKey,
+          salida: salidaPayload,
+          factura: facturaPayload
+        })
+      });
+
+      const resData = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 409) {
+          _currentVentaFacturaIdempotencyKey = generateIdempotencyKey();
+          await fetchInitialState(false);
+          refreshVentaFacturaConsecutivoPreview();
+        }
+        showCustomAlert(resData.error || "No fue posible procesar la salida y factura en base de datos.", "error");
+        return;
+      }
+
+      const persistedSalida = resData.salida;
+      const persistedFactura = resData.factura;
+      const salId = persistedSalida.id;
+      const facId = persistedFactura.id;
+
+      const vfConsecEl = document.getElementById("vf-consecutivo");
+      if (vfConsecEl) vfConsecEl.textContent = facId;
+
+      const liveSalida = { ...persistedSalida };
+      if (liveSalida.carrierGuide === "__LAZY_IMAGE__" && draft.carrierGuide) {
+        liveSalida.carrierGuide = draft.carrierGuide;
+      }
+
+      upsertStateRecord("salidas", liveSalida, "id", persistedSalida);
+      upsertStateRecord("facturacion", persistedFactura, "id");
       updateSummaryWidget();
 
-      modal.classList.add("hidden");
-      _pendingVentaFacturaDraft = null;
+      const pdfFilename = `Factura De Venta_${facId}_${persistedFactura.client || nombre}.pdf`;
+      let pdfOk = true;
+      try {
+        await exportFacturaVectorPDF(persistedFactura, pdfFilename);
+      } catch (pdfErr) {
+        pdfOk = false;
+        console.error("Error exportando PDF de factura ME:", pdfErr);
+      }
+
+      resetVentaFacturaModalState();
       resetStockExitForm();
 
-      showCustomAlert(`✅ Salida ${salId} y Factura de Venta ${facId} generadas y exportadas en PDF con éxito.`, "success");
+      if (pdfOk) {
+        showCustomAlert(`✅ Salida ${salId} y Factura de Venta ${facId} generadas y exportadas en PDF con éxito.`, "success");
+      } else {
+        showCustomAlert(`⚠️ Salida ${salId} y Factura de Venta ${facId} guardadas correctamente, pero ocurrió un error al descargar el PDF. Puede exportarlo desde Documentos Creados.`, "warning");
+      }
     } catch (err) {
-      console.error("Error al procesar salida y factura ME:", err);
-      showCustomAlert("Ocurrió un error al generar el PDF de la factura. Verifique los datos e intente nuevamente.", "error");
+      console.error("Error de red al procesar salida y factura ME:", err);
+      showCustomAlert("Error de conexión con el servidor. Puede volver a presionar el botón de forma segura sin riesgo de duplicar la venta ni la factura.", "error");
     } finally {
+      _activeTransactionalWrites = Math.max(0, _activeTransactionalWrites - 1);
       _isProcessingVentaFactura = false;
       if (submitBtn) {
         submitBtn.disabled = false;
+        submitBtn.removeAttribute("aria-busy");
         submitBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Generar y Exportar Factura PDF`;
       }
+      if (cancelBtn) cancelBtn.disabled = false;
+      if (closeBtn) closeBtn.disabled = false;
     }
   });
 }
@@ -12452,12 +13134,14 @@ function initVentaFacturaModalBindings() {
 function openVentaFacturaModal(draft) {
   initVentaFacturaModalBindings();
   _pendingVentaFacturaDraft = draft;
+  _currentVentaFacturaIdempotencyKey = generateIdempotencyKey();
 
   const modal = document.getElementById("modal-venta-factura");
   if (!modal) return;
 
   const consec = getNextFacturaConsecutivo("Factura De Venta");
   document.getElementById("vf-consecutivo").textContent = consec;
+  refreshVentaFacturaConsecutivoPreview();
   document.getElementById("vf-fecha").value = draft.date || new Date().toISOString().split("T")[0];
   document.getElementById("vf-nombre").value = draft.clNombre || "";
 

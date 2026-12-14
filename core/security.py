@@ -121,7 +121,9 @@ class StrictCORSMiddleware:
                 response["Access-Control-Allow-Origin"] = origin
                 response["Access-Control-Allow-Credentials"] = "true"
                 response["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-                response["Access-Control-Allow-Headers"] = "Content-Type, X-CSRFToken, Authorization"
+                response["Access-Control-Allow-Headers"] = (
+                    "Content-Type, X-CSRFToken, Authorization, Idempotency-Key, X-Idempotency-Key"
+                )
                 response["Access-Control-Max-Age"] = "86400"
                 response["Vary"] = "Origin"
                 return response

@@ -17,6 +17,11 @@ urlpatterns = [
     path('sync-state', views.sync_state, name='sync_state'),
     path('sync-metadata', views.sync_metadata, name='sync_metadata'),
 
+    # Rutas transaccionales atómicas de Facturación e Inventario (consecutivos + idempotencia)
+    path('facturacion/next-preview', views.facturacion_next_preview_view, name='facturacion-next-preview'),
+    path('facturacion/create', views.create_factura_atomic_view, name='facturacion-create-atomic'),
+    path('salidas/create-atomic', views.create_salida_atomic_view, name='salidas-create-atomic'),
+
     # Rutas dinámicas (Deben ir al final para no interferir con las rutas específicas)
     path('<str:resource_name>', views.api_resource, name='api_resource_list'),
     path('<str:resource_name>/<path:resource_id>', views.api_resource, name='api_resource_detail'),

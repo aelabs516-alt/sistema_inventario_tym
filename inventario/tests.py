@@ -1,12 +1,27 @@
 import base64
 import json
-from django.test import TestCase, Client
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from django.core.cache import cache
+from django.db import IntegrityError, connections
+from django.test import TestCase, TransactionTestCase, Client
 from core.security import register_authenticated_session
-from .models import AppUser, Salida
+from .models import (
+    AppUser,
+    DocumentSequence,
+    Factura,
+    IdempotencyRecord,
+    Ingreso,
+    Product,
+    Reserva,
+    Salida,
+)
 
 
 class SalidaCarrierGuidePdfTests(TestCase):
     def setUp(self):
+        cache.clear()
         self.client = Client()
         AppUser.objects.create(
             id="admin@inventario.com",
@@ -130,3 +145,884 @@ class SalidaCarrierGuidePdfTests(TestCase):
         csp = res.headers.get("Content-Security-Policy", "")
         self.assertIn("frame-src 'self' blob: data:", csp)
         self.assertIn("object-src 'self' blob: data:", csp)
+
+
+class BillingIdempotencySchemaAndInventoryTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.admin_client = Client(REMOTE_ADDR="10.10.0.1")
+        self.seller1_client = Client(REMOTE_ADDR="10.10.0.2")
+        self.seller2_client = Client(REMOTE_ADDR="10.10.0.3")
+
+        users = [
+            ("admin@inventario.com", "ADMIN", "Administrador"),
+            ("ventas1@inventario.com", "VENTAS1", "Ventas"),
+            ("ventas2@inventario.com", "VENTAS2", "Ventas"),
+        ]
+        for email, uname, role in users:
+            AppUser.objects.create(
+                id=email,
+                data={
+                    "email": email,
+                    "username": uname,
+                    "password": "StrongPassword2026!",
+                    "name": uname,
+                    "role": role,
+                    "perms": [],
+                },
+            )
+
+        for cli, email in (
+            (self.admin_client, "admin@inventario.com"),
+            (self.seller1_client, "ventas1@inventario.com"),
+            (self.seller2_client, "ventas2@inventario.com"),
+        ):
+            res = cli.post(
+                "/api/auth/login",
+                data=json.dumps({"email": email, "password": "StrongPassword2026!"}),
+                content_type="application/json",
+            )
+            self.assertEqual(res.status_code, 200)
+
+        # Semilla de productos e ingreso de inventario
+        Product.objects.create(
+            id="SKU-TM-01",
+            data={"sku": "SKU-TM-01", "name": "Baston Ortopedico", "category": "T&M", "barcode": "7700001"},
+        )
+        Product.objects.create(
+            id="SKU-ME-01",
+            data={"sku": "SKU-ME-01", "name": "Silla Electrica Pro", "category": "ME", "barcode": "7700002"},
+        )
+        Ingreso.objects.create(
+            id="ING-0001",
+            data={
+                "id": "ING-0001",
+                "date": "2026-12-10",
+                "warehouse": "Bodega Principal",
+                "condition": "Bueno",
+                "items": [
+                    {"sku": "SKU-TM-01", "name": "Baston Ortopedico", "category": "T&M", "qty": 5},
+                    {
+                        "sku": "SKU-ME-01",
+                        "name": "Silla Electrica Pro",
+                        "category": "ME",
+                        "qty": 2,
+                        "serials": ["SN-ME-101", "SN-ME-102"],
+                    },
+                ],
+            },
+        )
+
+    def _sample_doc(self, doc_type="Cotización", client_name="CLIENTE UNO", nit="900111222", prod_desc="BASTON ORTOPEDICO"):
+        return {
+            "date": "2026-12-14",
+            "docType": doc_type,
+            "client": client_name,
+            "nit": nit,
+            "direccion": "CALLE 10 # 20-30",
+            "telefono": "3001234567",
+            "departamento": "Antioquia",
+            "ciudad": "Medellín",
+            "correo": "cliente@empresa.com",
+            "observaciones": "",
+            "items": [
+                {"rowType": "catalog", "qty": 2, "desc": prod_desc, "unitPrice": 80000, "discount": 5000}
+            ],
+        }
+
+    def test_idempotency_prevents_duplicate_billing_documents_on_repeated_clicks(self):
+        idem_key = str(uuid.uuid4())
+        payload = {
+            "idempotency_key": idem_key,
+            "document": self._sample_doc("Cotización", "EMPRESA ALFA SAS", "901000111"),
+        }
+
+        res1 = self.seller1_client.post(
+            "/api/facturacion/create",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+        self.assertEqual(res1.status_code, 201)
+        data1 = res1.json()
+        self.assertEqual(data1["id"], "COT-1001")
+        self.assertFalse(data1["idempotent_replay"])
+
+        # Reintento / doble clic con la misma idempotency_key NO crea COT-1002
+        res2 = self.seller1_client.post(
+            "/api/facturacion/create",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+        self.assertEqual(res2.status_code, 200)
+        data2 = res2.json()
+        self.assertEqual(data2["id"], "COT-1001")
+        self.assertTrue(data2["idempotent_replay"])
+        self.assertEqual(Factura.objects.count(), 1)
+
+        # Reutilizar la misma idempotency_key para un cliente distinto es rechazado con 409
+        conflicting_payload = {
+            "idempotency_key": idem_key,
+            "document": self._sample_doc("Cotización", "EMPRESA BETA SAS", "901999888"),
+        }
+        res_conflict = self.seller1_client.post(
+            "/api/facturacion/create",
+            data=json.dumps(conflicting_payload),
+            content_type="application/json",
+        )
+        self.assertEqual(res_conflict.status_code, 409)
+        self.assertEqual(Factura.objects.count(), 1)
+
+    def test_independent_sequences_for_cotizacion_prefactura_and_factura_and_user_isolation(self):
+        r_cot1 = self.seller1_client.post(
+            "/api/facturacion/create",
+            data=json.dumps({
+                "idempotency_key": str(uuid.uuid4()),
+                "document": self._sample_doc("Cotización", "CLIENTE A", "111111"),
+            }),
+            content_type="application/json",
+        )
+        r_cot2 = self.seller2_client.post(
+            "/api/facturacion/create",
+            data=json.dumps({
+                "idempotency_key": str(uuid.uuid4()),
+                "document": self._sample_doc("Cotización", "CLIENTE B", "222222"),
+            }),
+            content_type="application/json",
+        )
+        r_pre1 = self.seller1_client.post(
+            "/api/facturacion/create",
+            data=json.dumps({
+                "idempotency_key": str(uuid.uuid4()),
+                "document": self._sample_doc("Pre-Factura", "CLIENTE C", "333333"),
+            }),
+            content_type="application/json",
+        )
+        r_fac1 = self.seller2_client.post(
+            "/api/facturacion/create",
+            data=json.dumps({
+                "idempotency_key": str(uuid.uuid4()),
+                "document": self._sample_doc("Factura De Venta", "CLIENTE D", "444444"),
+            }),
+            content_type="application/json",
+        )
+
+        self.assertEqual(r_cot1.json()["id"], "COT-1001")
+        self.assertEqual(r_cot2.json()["id"], "COT-1002")
+        self.assertEqual(r_pre1.json()["id"], "PRE-1001")
+        self.assertEqual(r_fac1.json()["id"], "FAC-1001")
+
+        # Verificar aislamiento estricto de datos y usuario creador entre sesiones
+        doc_a = Factura.objects.get(id="COT-1001").data
+        doc_b = Factura.objects.get(id="COT-1002").data
+        self.assertEqual(doc_a["client"], "CLIENTE A")
+        self.assertEqual(doc_a["createdBy"], "ventas1@inventario.com")
+        self.assertEqual(doc_b["client"], "CLIENTE B")
+        self.assertEqual(doc_b["createdBy"], "ventas2@inventario.com")
+
+        # Endpoint preview retorna el siguiente estimado real desde BD
+        prev = self.seller1_client.get("/api/facturacion/next-preview?docType=Cotizaci%C3%B3n")
+        self.assertEqual(prev.status_code, 200)
+        self.assertEqual(prev.json()["nextId"], "COT-1003")
+
+    def test_database_schema_unique_constraints_block_duplicates(self):
+        Factura.objects.create(
+            id="COT-1001",
+            data={"id": "COT-1001", "docType": "Cotización", "client": "UNO"},
+            idempotency_key="idem-fixed-0001",
+            salida_ref_id="SAL-0099",
+        )
+
+        # 1. Mismo (doc_type, consecutive_number) incluso con padding distinto viola UNIQUE
+        with self.assertRaises(IntegrityError):
+            with django_atomic_savepoint():
+                Factura.objects.create(
+                    id="COT-01001",
+                    data={"id": "COT-01001", "docType": "Cotización", "client": "DOS"},
+                )
+
+        # 2. Mismo idempotency_key viola UNIQUE
+        with self.assertRaises(IntegrityError):
+            with django_atomic_savepoint():
+                Factura.objects.create(
+                    id="COT-1002",
+                    data={"id": "COT-1002", "docType": "Cotización", "client": "DOS"},
+                    idempotency_key="idem-fixed-0001",
+                )
+
+        # 3. Misma salida_ref_id viola UNIQUE (una salida no puede facturarse dos veces)
+        with self.assertRaises(IntegrityError):
+            with django_atomic_savepoint():
+                Factura.objects.create(
+                    id="FAC-1001",
+                    data={"id": "FAC-1001", "docType": "Factura De Venta", "salidaId": "SAL-0099"},
+                )
+
+        # 4. Series SAL y SAL-XLS coexisten, pero mismo (series, consecutive_number) viola UNIQUE
+        Salida.objects.create(id="SAL-0001", data={"id": "SAL-0001"})
+        Salida.objects.create(id="SAL-XLS-0001", data={"id": "SAL-XLS-0001"})
+        with self.assertRaises(IntegrityError):
+            with django_atomic_savepoint():
+                Salida.objects.create(id="SAL-00001", data={"id": "SAL-00001"})
+
+    def test_atomic_me_sale_and_invoice_idempotency_and_stock_rollback(self):
+        idem_key = str(uuid.uuid4())
+        atomic_payload = {
+            "idempotency_key": idem_key,
+            "salida": {
+                "date": "2026-12-14",
+                "warehouse": "Bodega Principal",
+                "pve": "Local",
+                "items": [
+                    {
+                        "sku": "SKU-ME-01",
+                        "name": "Silla Electrica Pro",
+                        "category": "ME",
+                        "qty": 1,
+                        "price": 3500000,
+                        "warehouse": "Bodega Principal",
+                        "serials": ["SN-ME-101"],
+                    }
+                ],
+                "client": "Nombre: CARLOS RUIZ | Cédula: 80123456 | Contacto: 3109876543",
+                "carrier": "Servientrega",
+                "seller": "Vendedor 1",
+                "channel": "WhatsApp",
+                "ean": "SN-ME-101",
+            },
+            "factura": self._sample_doc("Factura De Venta", "CARLOS RUIZ", "80123456", "SILLA ELECTRICA PRO"),
+        }
+
+        res1 = self.seller1_client.post(
+            "/api/salidas/create-atomic",
+            data=json.dumps(atomic_payload),
+            content_type="application/json",
+        )
+        self.assertEqual(res1.status_code, 201)
+        body1 = res1.json()
+        self.assertEqual(body1["salida_id"], "SAL-0001")
+        self.assertEqual(body1["factura_id"], "FAC-1001")
+        self.assertEqual(body1["salida"]["facturaId"], "FAC-1001")
+        self.assertEqual(body1["factura"]["salidaId"], "SAL-0001")
+
+        # Reintento con la misma idempotency_key NO vuelve a descontar inventario ni duplica documentos
+        res_retry = self.seller1_client.post(
+            "/api/salidas/create-atomic",
+            data=json.dumps(atomic_payload),
+            content_type="application/json",
+        )
+        self.assertEqual(res_retry.status_code, 200)
+        self.assertTrue(res_retry.json()["idempotent_replay"])
+        self.assertEqual(Salida.objects.count(), 1)
+        self.assertEqual(Factura.objects.count(), 1)
+
+        # Otro vendedor intenta despachar el MISMO serial SN-ME-101 ya vendido -> 409 y rollback total
+        second_attempt_same_serial = {
+            "idempotency_key": str(uuid.uuid4()),
+            "salida": dict(atomic_payload["salida"]),
+            "factura": self._sample_doc("Factura De Venta", "MARIA GOMEZ", "52999111", "SILLA ELECTRICA PRO"),
+        }
+        res_dup_serial = self.seller2_client.post(
+            "/api/salidas/create-atomic",
+            data=json.dumps(second_attempt_same_serial),
+            content_type="application/json",
+        )
+        self.assertEqual(res_dup_serial.status_code, 409)
+        self.assertEqual(Salida.objects.count(), 1)
+        self.assertEqual(Factura.objects.count(), 1)
+
+
+def django_atomic_savepoint():
+    from django.db import transaction
+    return transaction.atomic()
+
+
+class ConcurrentMultiUserBillingTransactionTests(TransactionTestCase):
+    def setUp(self):
+        cache.clear()
+        self.user_emails = [f"vendedor{i}@inventario.com" for i in range(1, 5)]
+        for idx, email in enumerate(self.user_emails, start=1):
+            AppUser.objects.create(
+                id=email,
+                data={
+                    "email": email,
+                    "username": f"VENDEDOR{idx}",
+                    "password": "StrongPassword2026!",
+                    "name": f"Vendedor {idx}",
+                    "role": "Ventas",
+                    "perms": [],
+                },
+            )
+
+        Product.objects.create(
+            id="SKU-CONC-01",
+            data={"sku": "SKU-CONC-01", "name": "Caminador Plegable", "category": "T&M", "barcode": "7709991"},
+        )
+        Product.objects.create(
+            id="SKU-ME-CONC",
+            data={"sku": "SKU-ME-CONC", "name": "Scooter Movilidad", "category": "ME", "barcode": "7709992"},
+        )
+        Ingreso.objects.create(
+            id="ING-0001",
+            data={
+                "id": "ING-0001",
+                "date": "2026-12-14",
+                "warehouse": "Bodega Central",
+                "condition": "Bueno",
+                "items": [
+                    {"sku": "SKU-CONC-01", "name": "Caminador Plegable", "category": "T&M", "qty": 10},
+                    {
+                        "sku": "SKU-ME-CONC",
+                        "name": "Scooter Movilidad",
+                        "category": "ME",
+                        "qty": 1,
+                        "serials": ["SN-LAST-UNIT"],
+                    },
+                ],
+            },
+        )
+
+    def test_four_users_creating_billing_documents_simultaneously_receive_unique_consecutives(self):
+        clients = []
+        for idx, email in enumerate(self.user_emails, start=1):
+            cli = Client(REMOTE_ADDR=f"10.20.0.{idx}")
+            login_res = cli.post(
+                "/api/auth/login",
+                data=json.dumps({"email": email, "password": "StrongPassword2026!"}),
+                content_type="application/json",
+            )
+            self.assertEqual(login_res.status_code, 200)
+            clients.append((idx, email, cli))
+
+        barrier = threading.Barrier(len(clients))
+
+        def worker_create_quote(idx: int, email: str, cli: Client):
+            try:
+                payload = {
+                    "idempotency_key": str(uuid.uuid4()),
+                    "document": {
+                        "date": "2026-12-14",
+                        "docType": "Cotización",
+                        "client": f"CLIENTE SIMULTANEO {idx}",
+                        "nit": f"90055500{idx}",
+                        "direccion": f"CRA {idx} # 10-20",
+                        "telefono": f"300000000{idx}",
+                        "departamento": "Antioquia",
+                        "ciudad": "Medellín",
+                        "correo": f"cliente{idx}@test.com",
+                        "observaciones": f"CREADO POR {email}",
+                        "items": [
+                            {
+                                "rowType": "catalog",
+                                "qty": idx,
+                                "desc": "CAMINADOR PLEGABLE",
+                                "unitPrice": 120000,
+                                "discount": 0,
+                            }
+                        ],
+                    },
+                }
+                barrier.wait(timeout=10)
+                res = cli.post(
+                    "/api/facturacion/create",
+                    data=json.dumps(payload),
+                    content_type="application/json",
+                )
+                return idx, email, res.status_code, res.json()
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=len(clients)) as pool:
+            futures = [
+                pool.submit(worker_create_quote, idx, email, cli)
+                for idx, email, cli in clients
+            ]
+            results = [f.result() for f in futures]
+
+        assigned_ids = []
+        for idx, email, status_code, body in results:
+            self.assertEqual(status_code, 201, msg=f"Fallo en worker {email}: {body}")
+            assigned_ids.append(body["id"])
+            # Cada respuesta conserva intacto su propio cliente y creador
+            self.assertEqual(body["document"]["client"], f"CLIENTE SIMULTANEO {idx}")
+            self.assertEqual(body["document"]["createdBy"], email)
+
+        self.assertEqual(sorted(assigned_ids), ["COT-1001", "COT-1002", "COT-1003", "COT-1004"])
+        self.assertEqual(Factura.objects.count(), 4)
+
+    def test_two_users_competing_simultaneously_for_last_inventory_unit_never_double_deduct(self):
+        pair_emails = self.user_emails[:2]
+        clients = []
+        for idx, email in enumerate(pair_emails, start=1):
+            cli = Client(REMOTE_ADDR=f"10.30.0.{idx}")
+            login_res = cli.post(
+                "/api/auth/login",
+                data=json.dumps({"email": email, "password": "StrongPassword2026!"}),
+                content_type="application/json",
+            )
+            self.assertEqual(login_res.status_code, 200)
+            clients.append((idx, email, cli))
+
+        barrier = threading.Barrier(2)
+
+        def worker_sell_last_me_unit(idx: int, email: str, cli: Client):
+            try:
+                payload = {
+                    "idempotency_key": str(uuid.uuid4()),
+                    "salida": {
+                        "date": "2026-12-14",
+                        "warehouse": "Bodega Central",
+                        "pve": "Local",
+                        "items": [
+                            {
+                                "sku": "SKU-ME-CONC",
+                                "name": "Scooter Movilidad",
+                                "category": "ME",
+                                "qty": 1,
+                                "price": 4200000,
+                                "warehouse": "Bodega Central",
+                                "serials": ["SN-LAST-UNIT"],
+                            }
+                        ],
+                        "client": f"Nombre: COMPRADOR {idx} | Cédula: 7000{idx} | Contacto: 311000000{idx}",
+                        "carrier": "Coordinadora",
+                        "seller": f"Vendedor {idx}",
+                        "channel": "Local",
+                        "ean": "SN-LAST-UNIT",
+                    },
+                    "factura": {
+                        "date": "2026-12-14",
+                        "docType": "Factura De Venta",
+                        "client": f"COMPRADOR {idx}",
+                        "nit": f"7000{idx}",
+                        "direccion": "AV 80 # 30-10",
+                        "telefono": f"311000000{idx}",
+                        "departamento": "Antioquia",
+                        "ciudad": "Medellín",
+                        "items": [
+                            {
+                                "rowType": "catalog",
+                                "qty": 1,
+                                "desc": "SCOOTER MOVILIDAD",
+                                "unitPrice": 4200000,
+                                "discount": 0,
+                            }
+                        ],
+                    },
+                }
+                barrier.wait(timeout=10)
+                res = cli.post(
+                    "/api/salidas/create-atomic",
+                    data=json.dumps(payload),
+                    content_type="application/json",
+                )
+                return res.status_code, res.json()
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(worker_sell_last_me_unit, *clients[0])
+            f2 = pool.submit(worker_sell_last_me_unit, *clients[1])
+            outcomes = [f1.result(), f2.result()]
+
+        statuses = sorted([code for code, _ in outcomes])
+        # Exactamente 1 venta se procesa (201) y la otra es rechazada por falta de stock/serial (409)
+        self.assertEqual(statuses, [201, 409], msg=f"Resultados inesperados: {outcomes}")
+        self.assertEqual(Salida.objects.count(), 1)
+        self.assertEqual(Factura.objects.count(), 1)
+
+    def test_two_users_selling_different_me_serials_simultaneously_get_distinct_linked_documents(self):
+        Ingreso.objects.create(
+            id="ING-0002",
+            data={
+                "id": "ING-0002",
+                "date": "2026-12-14",
+                "warehouse": "Bodega Central",
+                "condition": "Bueno",
+                "items": [
+                    {
+                        "sku": "SKU-ME-CONC",
+                        "name": "Scooter Movilidad",
+                        "category": "ME",
+                        "qty": 2,
+                        "serials": ["SN-PAR-01", "SN-PAR-02"],
+                    }
+                ],
+            },
+        )
+        pair_emails = self.user_emails[:2]
+        clients = []
+        for idx, email in enumerate(pair_emails, start=1):
+            cli = Client(REMOTE_ADDR=f"10.40.0.{idx}")
+            self.assertEqual(
+                cli.post(
+                    "/api/auth/login",
+                    data=json.dumps({"email": email, "password": "StrongPassword2026!"}),
+                    content_type="application/json",
+                ).status_code,
+                200,
+            )
+            clients.append((idx, email, cli, f"SN-PAR-0{idx}"))
+
+        barrier = threading.Barrier(2)
+
+        def worker_sell_distinct(idx: int, email: str, cli: Client, serial: str):
+            try:
+                payload = {
+                    "idempotency_key": str(uuid.uuid4()),
+                    "salida": {
+                        "date": "2026-12-14",
+                        "warehouse": "Bodega Central",
+                        "pve": "Local",
+                        "items": [
+                            {
+                                "sku": "SKU-ME-CONC",
+                                "name": "Scooter Movilidad",
+                                "category": "ME",
+                                "qty": 1,
+                                "price": 4500000,
+                                "warehouse": "Bodega Central",
+                                "serials": [serial],
+                            }
+                        ],
+                        "client": f"Nombre: CLIENTE ME {idx} | Cédula: 8800{idx} | Contacto: 320000000{idx}",
+                        "carrier": "Servientrega",
+                        "seller": f"Vendedor {idx}",
+                        "channel": "WhatsApp",
+                        "ean": serial,
+                    },
+                    "factura": {
+                        "date": "2026-12-14",
+                        "docType": "Factura De Venta",
+                        "client": f"CLIENTE ME {idx}",
+                        "nit": f"8800{idx}",
+                        "direccion": f"CALLE {idx}0 # 5-10",
+                        "telefono": f"320000000{idx}",
+                        "departamento": "Antioquia",
+                        "ciudad": "Medellín",
+                        "items": [
+                            {
+                                "rowType": "catalog",
+                                "qty": 1,
+                                "desc": "SCOOTER MOVILIDAD",
+                                "unitPrice": 4500000,
+                                "discount": 0,
+                            }
+                        ],
+                    },
+                }
+                barrier.wait(timeout=10)
+                res = cli.post(
+                    "/api/salidas/create-atomic",
+                    data=json.dumps(payload),
+                    content_type="application/json",
+                )
+                return idx, res.status_code, res.json()
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = [
+                f.result()
+                for f in (
+                    pool.submit(worker_sell_distinct, *clients[0]),
+                    pool.submit(worker_sell_distinct, *clients[1]),
+                )
+            ]
+
+        for idx, code, body in outcomes:
+            self.assertEqual(code, 201, msg=f"Fallo venta simultánea {idx}: {body}")
+            self.assertEqual(body["factura"]["client"], f"CLIENTE ME {idx}")
+            self.assertEqual(body["factura"]["salidaId"], body["salida"]["id"])
+            self.assertEqual(body["salida"]["facturaId"], body["factura"]["id"])
+
+        sal_ids = sorted(body["salida_id"] for _, _, body in outcomes)
+        fac_ids = sorted(body["factura_id"] for _, _, body in outcomes)
+        self.assertEqual(sal_ids, ["SAL-0001", "SAL-0002"])
+        self.assertEqual(fac_ids, ["FAC-1001", "FAC-1002"])
+
+    def test_parallel_duplicate_requests_with_same_idempotency_key_create_single_document(self):
+        email = self.user_emails[0]
+        cli1 = Client(REMOTE_ADDR="10.50.0.1")
+        cli2 = Client(REMOTE_ADDR="10.50.0.2")
+        for cli in (cli1, cli2):
+            self.assertEqual(
+                cli.post(
+                    "/api/auth/login",
+                    data=json.dumps({"email": email, "password": "StrongPassword2026!"}),
+                    content_type="application/json",
+                ).status_code,
+                200,
+            )
+
+        shared_idem = str(uuid.uuid4())
+        shared_payload = {
+            "idempotency_key": shared_idem,
+            "document": {
+                "date": "2026-12-14",
+                "docType": "Pre-Factura",
+                "client": "DOBLE ENVIO SIMULTANEO SAS",
+                "nit": "901777666",
+                "direccion": "CL 50 # 40-10",
+                "telefono": "3007776655",
+                "departamento": "Antioquia",
+                "ciudad": "Itagüí",
+                "items": [
+                    {"rowType": "catalog", "qty": 1, "desc": "CAMINADOR PLEGABLE", "unitPrice": 150000, "discount": 0}
+                ],
+            },
+        }
+        barrier = threading.Barrier(2)
+
+        def send_duplicate(cli: Client):
+            try:
+                barrier.wait(timeout=10)
+                res = cli.post(
+                    "/api/facturacion/create",
+                    data=json.dumps(shared_payload),
+                    content_type="application/json",
+                )
+                return res.status_code, res.json()
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            r1, r2 = [f.result() for f in (pool.submit(send_duplicate, cli1), pool.submit(send_duplicate, cli2))]
+
+        self.assertEqual(sorted([r1[0], r2[0]]), [200, 201])
+        self.assertEqual(r1[1]["id"], "PRE-1001")
+        self.assertEqual(r2[1]["id"], "PRE-1001")
+        self.assertEqual(Factura.objects.count(), 1)
+
+    def test_cross_module_simultaneous_facturacion_and_salidas_me_accesorios_share_unified_fac_sequence(self):
+        Product.objects.create(
+            id="SKU-ACC-01",
+            data={"sku": "SKU-ACC-01", "name": "Bateria Litio Scooter", "category": "Accesorios ME", "barcode": "7709993"},
+        )
+        Ingreso.objects.create(
+            id="ING-0003",
+            data={
+                "id": "ING-0003",
+                "date": "2026-12-14",
+                "warehouse": "Bodega Central",
+                "condition": "Bueno",
+                "items": [
+                    {
+                        "sku": "SKU-ME-CONC",
+                        "name": "Scooter Movilidad",
+                        "category": "ME",
+                        "qty": 1,
+                        "serials": ["SN-CROSS-01"],
+                    },
+                    {
+                        "sku": "SKU-ACC-01",
+                        "name": "Bateria Litio Scooter",
+                        "category": "Accesorios ME",
+                        "qty": 5,
+                    },
+                ],
+            },
+        )
+
+        # 3 usuarios autenticados: 1 factura desde módulo Facturación y 2 desde módulo Salidas (ME y Accesorios ME)
+        tri_clients = []
+        for idx, email in enumerate(self.user_emails[:3], start=1):
+            cli = Client(REMOTE_ADDR=f"10.60.0.{idx}")
+            self.assertEqual(
+                cli.post(
+                    "/api/auth/login",
+                    data=json.dumps({"email": email, "password": "StrongPassword2026!"}),
+                    content_type="application/json",
+                ).status_code,
+                200,
+            )
+            tri_clients.append((idx, email, cli))
+
+        barrier = threading.Barrier(3)
+
+        def worker_from_facturacion(idx: int, email: str, cli: Client):
+            try:
+                payload = {
+                    "idempotency_key": str(uuid.uuid4()),
+                    "document": {
+                        "date": "2026-12-14",
+                        "docType": "Factura De Venta",
+                        "client": "CLIENTE MODULO FACTURACION",
+                        "nit": "900100001",
+                        "direccion": "CL 10 # 10-10",
+                        "telefono": "3001110001",
+                        "departamento": "Antioquia",
+                        "ciudad": "Medellín",
+                        "items": [
+                            {"rowType": "catalog", "qty": 1, "desc": "CAMINADOR PLEGABLE", "unitPrice": 180000, "discount": 0}
+                        ],
+                    },
+                }
+                barrier.wait(timeout=10)
+                res = cli.post("/api/facturacion/create", data=json.dumps(payload), content_type="application/json")
+                return "facturacion", email, res.status_code, res.json()
+            finally:
+                connections.close_all()
+
+        def worker_from_salidas_me(idx: int, email: str, cli: Client):
+            try:
+                payload = {
+                    "idempotency_key": str(uuid.uuid4()),
+                    "salida": {
+                        "date": "2026-12-14",
+                        "warehouse": "Bodega Central",
+                        "pve": "Local",
+                        "items": [
+                            {
+                                "sku": "SKU-ME-CONC",
+                                "name": "Scooter Movilidad",
+                                "category": "ME",
+                                "qty": 1,
+                                "price": 4300000,
+                                "warehouse": "Bodega Central",
+                                "serials": ["SN-CROSS-01"],
+                            }
+                        ],
+                        "client": "Nombre: CLIENTE SALIDAS ME | Cédula: 900100002 | Contacto: 3001110002",
+                        "carrier": "Servientrega",
+                        "seller": "Vendedor 2",
+                        "channel": "WhatsApp",
+                        "ean": "SN-CROSS-01",
+                    },
+                    "factura": {
+                        "date": "2026-12-14",
+                        "docType": "Factura De Venta",
+                        "client": "CLIENTE SALIDAS ME",
+                        "nit": "900100002",
+                        "direccion": "CL 20 # 20-20",
+                        "telefono": "3001110002",
+                        "departamento": "Antioquia",
+                        "ciudad": "Medellín",
+                        "items": [
+                            {"rowType": "catalog", "qty": 1, "desc": "SCOOTER MOVILIDAD", "unitPrice": 4300000, "discount": 0}
+                        ],
+                    },
+                }
+                barrier.wait(timeout=10)
+                res = cli.post("/api/salidas/create-atomic", data=json.dumps(payload), content_type="application/json")
+                return "salidas_me", email, res.status_code, res.json()
+            finally:
+                connections.close_all()
+
+        def worker_from_salidas_accesorios_me(idx: int, email: str, cli: Client):
+            try:
+                payload = {
+                    "idempotency_key": str(uuid.uuid4()),
+                    "salida": {
+                        "date": "2026-12-14",
+                        "warehouse": "Bodega Central",
+                        "pve": "Local",
+                        "items": [
+                            {
+                                "sku": "SKU-ACC-01",
+                                "name": "Bateria Litio Scooter",
+                                "category": "Accesorios ME",
+                                "qty": 2,
+                                "price": 650000,
+                                "warehouse": "Bodega Central",
+                                "serials": [],
+                            }
+                        ],
+                        "client": "Nombre: CLIENTE SALIDAS ACCESORIOS | Cédula: 900100003 | Contacto: 3001110003",
+                        "carrier": "Coordinadora",
+                        "seller": "Vendedor 3",
+                        "channel": "Local",
+                        "ean": "7709993",
+                    },
+                    "factura": {
+                        "date": "2026-12-14",
+                        "docType": "Factura De Venta",
+                        "client": "CLIENTE SALIDAS ACCESORIOS",
+                        "nit": "900100003",
+                        "direccion": "CL 30 # 30-30",
+                        "telefono": "3001110003",
+                        "departamento": "Antioquia",
+                        "ciudad": "Envigado",
+                        "items": [
+                            {"rowType": "catalog", "qty": 2, "desc": "BATERIA LITIO SCOOTER", "unitPrice": 650000, "discount": 0}
+                        ],
+                    },
+                }
+                barrier.wait(timeout=10)
+                res = cli.post("/api/salidas/create-atomic", data=json.dumps(payload), content_type="application/json")
+                return "salidas_acc", email, res.status_code, res.json()
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_fact = pool.submit(worker_from_facturacion, *tri_clients[0])
+            f_me = pool.submit(worker_from_salidas_me, *tri_clients[1])
+            f_acc = pool.submit(worker_from_salidas_accesorios_me, *tri_clients[2])
+            results = [f_fact.result(), f_me.result(), f_acc.result()]
+
+        fac_ids = []
+        sal_ids = []
+        for origin, email, status_code, body in results:
+            self.assertEqual(status_code, 201, msg=f"Error en {origin} ({email}): {body}")
+            if origin == "facturacion":
+                fac_ids.append(body["id"])
+                self.assertEqual(body["document"]["client"], "CLIENTE MODULO FACTURACION")
+                self.assertEqual(body["document"]["createdBy"], email)
+            elif origin == "salidas_me":
+                fac_ids.append(body["factura_id"])
+                sal_ids.append(body["salida_id"])
+                self.assertEqual(body["factura"]["client"], "CLIENTE SALIDAS ME")
+                self.assertEqual(body["factura"]["salidaId"], body["salida_id"])
+                self.assertEqual(body["salida"]["facturaId"], body["factura_id"])
+            elif origin == "salidas_acc":
+                fac_ids.append(body["factura_id"])
+                sal_ids.append(body["salida_id"])
+                self.assertEqual(body["factura"]["client"], "CLIENTE SALIDAS ACCESORIOS")
+                self.assertEqual(body["factura"]["salidaId"], body["salida_id"])
+                self.assertEqual(body["salida"]["facturaId"], body["factura_id"])
+
+        # Numeración FAC-xxxx 100% unificada y secuencial entre Facturación y Salidas
+        self.assertEqual(sorted(fac_ids), ["FAC-1001", "FAC-1002", "FAC-1003"])
+        self.assertEqual(sorted(sal_ids), ["SAL-0001", "SAL-0002"])
+        self.assertEqual(Factura.objects.count(), 3)
+        self.assertEqual(Salida.objects.count(), 2)
+
+    def test_salidas_enforces_authoritative_db_category_for_accesorios_me_and_prevents_unbilled_stock_deduction(self):
+        Product.objects.create(
+            id="SKU-ACC-STRICT",
+            data={"sku": "SKU-ACC-STRICT", "name": "Cargador Original ME", "category": "Accesorios ME", "barcode": "7708881"},
+        )
+        Ingreso.objects.create(
+            id="ING-0004",
+            data={
+                "id": "ING-0004",
+                "date": "2026-12-14",
+                "warehouse": "Bodega Central",
+                "condition": "Bueno",
+                "items": [{"sku": "SKU-ACC-STRICT", "name": "Cargador Original ME", "category": "Accesorios ME", "qty": 3}],
+            },
+        )
+        cli = Client(REMOTE_ADDR="10.70.0.1")
+        cli.post(
+            "/api/auth/login",
+            data=json.dumps({"email": self.user_emails[0], "password": "StrongPassword2026!"}),
+            content_type="application/json",
+        )
+
+        # Intento de crear salida de Accesorios ME camuflando category='T&M' sin factura -> bloqueado (400) y 0 descuento
+        spoofed_res = cli.post(
+            "/api/salidas/create-atomic",
+            data=json.dumps({
+                "idempotency_key": str(uuid.uuid4()),
+                "salida": {
+                    "date": "2026-12-14",
+                    "warehouse": "Bodega Central",
+                    "pve": "Local",
+                    "items": [{"sku": "SKU-ACC-STRICT", "category": "T&M", "qty": 2, "price": 200000}],
+                },
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(spoofed_res.status_code, 400)
+        self.assertEqual(Salida.objects.count(), 0)
+        self.assertEqual(Factura.objects.count(), 0)
+

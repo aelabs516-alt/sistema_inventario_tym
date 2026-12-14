@@ -1,7 +1,8 @@
 from django.contrib import admin
 from .models import (
     AppUser, Product, Warehouse, Pve, Carrier, Seller,
-    Ingreso, Salida, Traslado, Reserva, Factura, Garantia
+    Ingreso, Salida, Traslado, Reserva, Factura, Garantia,
+    DocumentSequence, IdempotencyRecord,
 )
 
 # 1. Creamos una clase base ya que todos tus modelos comparten la misma estructura (id y data)
@@ -74,3 +75,16 @@ class FacturaAdmin(JsonModelBaseAdmin):
 @admin.register(Garantia)
 class GarantiaAdmin(JsonModelBaseAdmin):
     pass
+
+
+@admin.register(DocumentSequence)
+class DocumentSequenceAdmin(admin.ModelAdmin):
+    list_display = ('doc_type', 'prefix', 'last_number', 'padding', 'updated_at')
+    search_fields = ('doc_type', 'prefix')
+
+
+@admin.register(IdempotencyRecord)
+class IdempotencyRecordAdmin(admin.ModelAdmin):
+    list_display = ('idempotency_key', 'scope', 'user_id', 'resource_id', 'secondary_resource_id', 'created_at')
+    search_fields = ('idempotency_key', 'resource_id', 'user_id')
+    list_filter = ('scope',)

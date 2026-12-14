@@ -71,11 +71,55 @@ CREATE TABLE IF NOT EXISTS "Reserva" (
     CONSTRAINT "Reserva_pkey" PRIMARY KEY ("id")
 );
 
--- Tabla: Factura
-CREATE TABLE IF NOT EXISTS "Factura" (
-    "id" TEXT NOT NULL,
+-- Tabla: Salida
+CREATE TABLE IF NOT EXISTS "salidas" (
+    "id" VARCHAR(255) NOT NULL,
     "data" JSONB NOT NULL,
-    CONSTRAINT "Factura_pkey" PRIMARY KEY ("id")
+    "series" VARCHAR(32) NULL,
+    "consecutive_number" BIGINT NULL,
+    "idempotency_key" VARCHAR(128) NULL,
+    "venta_num" VARCHAR(128) NULL,
+    CONSTRAINT "salidas_pkey" PRIMARY KEY ("id"),
+    CONSTRAINT "uniq_salida_series_consec" UNIQUE ("series", "consecutive_number"),
+    CONSTRAINT "uniq_salida_idempotency_key" UNIQUE ("idempotency_key")
+);
+
+-- Tabla: Factura (Cotización, Pre-Factura y Factura De Venta)
+CREATE TABLE IF NOT EXISTS "facturas" (
+    "id" VARCHAR(255) NOT NULL,
+    "data" JSONB NOT NULL,
+    "doc_type" VARCHAR(64) NULL,
+    "consecutive_number" BIGINT NULL,
+    "idempotency_key" VARCHAR(128) NULL,
+    "salida_ref_id" VARCHAR(255) NULL,
+    CONSTRAINT "facturas_pkey" PRIMARY KEY ("id"),
+    CONSTRAINT "uniq_factura_doctype_consec" UNIQUE ("doc_type", "consecutive_number"),
+    CONSTRAINT "uniq_factura_idempotency_key" UNIQUE ("idempotency_key"),
+    CONSTRAINT "uniq_factura_salida_ref" UNIQUE ("salida_ref_id")
+);
+
+-- Tabla de Control Atómico de Consecutivos (SELECT ... FOR UPDATE)
+CREATE TABLE IF NOT EXISTS "document_sequences" (
+    "doc_type" VARCHAR(64) NOT NULL,
+    "prefix" VARCHAR(16) NOT NULL,
+    "last_number" BIGINT NOT NULL DEFAULT 0,
+    "padding" SMALLINT NOT NULL DEFAULT 4,
+    "updated_at" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT "document_sequences_pkey" PRIMARY KEY ("doc_type"),
+    CONSTRAINT "document_sequences_prefix_key" UNIQUE ("prefix")
+);
+
+-- Tabla de Idempotencia Transaccional por Intento de Creación
+CREATE TABLE IF NOT EXISTS "idempotency_records" (
+    "idempotency_key" VARCHAR(128) NOT NULL,
+    "scope" VARCHAR(64) NOT NULL,
+    "user_id" VARCHAR(255) NOT NULL,
+    "request_hash" VARCHAR(64) NOT NULL,
+    "resource_id" VARCHAR(255) NOT NULL,
+    "secondary_resource_id" VARCHAR(255) NULL,
+    "response_payload" JSONB NOT NULL,
+    "created_at" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT "idempotency_records_pkey" PRIMARY KEY ("idempotency_key")
 );
 
 -- Tabla: Garantia
