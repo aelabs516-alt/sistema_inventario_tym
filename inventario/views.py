@@ -28,6 +28,8 @@ from .services import (
     create_salida_and_optional_factura_atomic,
     get_next_consecutive_preview,
     sync_sequence_floor_if_needed,
+    validate_inventory_document_deletion,
+    validate_inventory_document_mutation,
 )
 
 MODEL_MAPPING = {
@@ -940,6 +942,14 @@ def api_resource(request, resource_name, resource_id=None):
                     if (data.get('role') != old_role) or (data.get('perms') != old_perms) or (data.get('password') != old_pwd):
                         privilege_changed = True
 
+                if resource_name in ('ingresos', 'traslados', 'salidas') and isinstance(data, dict):
+                    data = validate_inventory_document_mutation(
+                        resource_name,
+                        resource_id,
+                        data,
+                        existing_obj=existing_obj,
+                    )
+
                 if existing_obj is not None:
                     existing_obj.data = data
                     existing_obj.save()
@@ -982,9 +992,16 @@ def api_resource(request, resource_name, resource_id=None):
                 return JsonResponse({'error': 'Solo un Administrador puede eliminar este documento'}, status=403)
         if resource_name == 'users':
             revoke_user_sessions(resource_id)
-        with transaction.atomic():
-            model_class.objects.filter(id=resource_id).delete()
-        return JsonResponse({'success': True})
+        try:
+            with transaction.atomic():
+                if resource_name in ('ingresos', 'traslados', 'salidas'):
+                    validate_inventory_document_deletion(resource_name, resource_id)
+                model_class.objects.filter(id=resource_id).delete()
+            return JsonResponse({'success': True})
+        except ConcurrencyConflictError as ce:
+            return JsonResponse({'error': str(ce)}, status=409)
+        except (BillingValidationError, ValueError) as ve:
+            return JsonResponse({'error': str(ve)}, status=400)
 
 
 @csrf_exempt

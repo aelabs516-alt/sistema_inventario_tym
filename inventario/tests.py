@@ -3,7 +3,9 @@ import json
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from io import StringIO
 from django.core.cache import cache
+from django.core.management import call_command
 from django.db import IntegrityError, connections
 from django.test import TestCase, TransactionTestCase, Client
 from core.security import register_authenticated_session
@@ -16,7 +18,9 @@ from .models import (
     Product,
     Reserva,
     Salida,
+    Traslado,
 )
+from .services import _compute_live_stock_and_serials
 
 
 class SalidaCarrierGuidePdfTests(TestCase):
@@ -1025,4 +1029,320 @@ class ConcurrentMultiUserBillingTransactionTests(TransactionTestCase):
         self.assertEqual(spoofed_res.status_code, 400)
         self.assertEqual(Salida.objects.count(), 0)
         self.assertEqual(Factura.objects.count(), 0)
+
+
+class StockSerialsSynchronizationTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.admin_client = Client(REMOTE_ADDR="10.80.0.1")
+        AppUser.objects.create(
+            id="admin@inventario.com",
+            data={
+                "email": "admin@inventario.com",
+                "username": "ADMIN",
+                "password": "StrongPassword2026!",
+                "name": "Admin",
+                "role": "Administrador",
+                "perms": [],
+            },
+        )
+        login_res = self.admin_client.post(
+            "/api/auth/login",
+            data=json.dumps({"email": "admin@inventario.com", "password": "StrongPassword2026!"}),
+            content_type="application/json",
+        )
+        self.assertEqual(login_res.status_code, 200)
+
+        Product.objects.create(
+            id="ME-SYNC-01",
+            data={"sku": "ME-SYNC-01", "name": "Scooter Electrico Pro", "category": "ME", "barcode": "7709991"},
+        )
+
+    def _factura_payload(self, qty=1):
+        return {
+            "date": "2026-12-14",
+            "docType": "Factura De Venta",
+            "client": "CLIENTE PRUEBA",
+            "nit": "900123456",
+            "direccion": "CALLE 1 # 2-3",
+            "telefono": "3001234567",
+            "departamento": "Antioquia",
+            "ciudad": "Medellín",
+            "correo": "TEST@PRUEBA.COM",
+            "observaciones": "",
+            "items": [{"rowType": "catalog", "qty": qty, "desc": "SCOOTER ELECTRICO PRO", "unitPrice": 1500000, "discount": 0}],
+        }
+
+    def test_damaged_ingreso_excludes_both_stock_and_serials(self):
+        Ingreso.objects.create(
+            id="ING-0001",
+            data={
+                "id": "ING-0001",
+                "date": "2026-12-10",
+                "warehouse": "Bodega Principal",
+                "condition": "Nuevo",
+                "items": [{"sku": "ME-SYNC-01", "category": "ME", "qty": 3, "serials": ["SN-1", "SN-2", "SN-3"]}],
+            },
+        )
+        Ingreso.objects.create(
+            id="ING-0002",
+            data={
+                "id": "ING-0002",
+                "date": "2026-12-11",
+                "warehouse": "Bodega Principal",
+                "condition": "Dañado",
+                "items": [{"sku": "ME-SYNC-01", "category": "ME", "qty": 1, "serials": ["SN-DAMAGED"]}],
+            },
+        )
+
+        stock, serials = _compute_live_stock_and_serials({"ME-SYNC-01"})
+        self.assertEqual(stock["ME-SYNC-01"]["Bodega Principal"], 3)
+        self.assertEqual(serials["ME-SYNC-01"]["Bodega Principal"], {"SN-1", "SN-2", "SN-3"})
+
+        # Intentar vender el serial dañado debe rechazarse con 409
+        res = self.admin_client.post(
+            "/api/salidas/create-atomic",
+            data=json.dumps({
+                "idempotency_key": str(uuid.uuid4()),
+                "salida": {
+                    "date": "2026-12-14",
+                    "warehouse": "Bodega Principal",
+                    "pve": "Local",
+                    "items": [{"sku": "ME-SYNC-01", "category": "ME", "qty": 1, "price": 1500000, "serials": ["SN-DAMAGED"]}],
+                },
+                "factura": self._factura_payload(1),
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 409)
+
+    def test_me_stock_in_ventas_syncs_with_four_available_serials_despite_legacy_qty_drift(self):
+        # Escenario legado: 4 seriales sanos ingresados pero qty desfasado a 3
+        Ingreso.objects.create(
+            id="ING-0001",
+            data={
+                "id": "ING-0001",
+                "date": "2026-12-10",
+                "warehouse": "Bodega Principal",
+                "condition": "Nuevo",
+                "items": [
+                    {"sku": "ME-SYNC-01", "category": "ME", "qty": 3, "serials": ["SN-1", "SN-2", "SN-3", "SN-4"]}
+                ],
+            },
+        )
+
+        stock, serials = _compute_live_stock_and_serials({"ME-SYNC-01"})
+        self.assertEqual(len(serials["ME-SYNC-01"]["Bodega Principal"]), 4)
+        self.assertEqual(stock["ME-SYNC-01"]["Bodega Principal"], 4)
+
+        # Ventas permite vender las 4 unidades reales porque hay 4 seriales disponibles
+        res = self.admin_client.post(
+            "/api/salidas/create-atomic",
+            data=json.dumps({
+                "idempotency_key": str(uuid.uuid4()),
+                "salida": {
+                    "date": "2026-12-14",
+                    "warehouse": "Bodega Principal",
+                    "pve": "Local",
+                    "items": [
+                        {
+                            "sku": "ME-SYNC-01",
+                            "category": "ME",
+                            "qty": 4,
+                            "price": 1500000,
+                            "serials": ["SN-1", "SN-2", "SN-3", "SN-4"],
+                        }
+                    ],
+                },
+                "factura": self._factura_payload(4),
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 201)
+        stock_after, serials_after = _compute_live_stock_and_serials({"ME-SYNC-01"})
+        self.assertEqual(stock_after["ME-SYNC-01"]["Bodega Principal"], 0)
+        self.assertEqual(serials_after["ME-SYNC-01"]["Bodega Principal"], set())
+
+    def test_chronological_replay_restores_returned_serial_and_handles_chained_transfers(self):
+        # 1. Ingreso inicial
+        Ingreso.objects.create(
+            id="ING-0001",
+            data={
+                "id": "ING-0001",
+                "date": "2026-12-01",
+                "createdAt": "2026-12-01T08:00:00Z",
+                "warehouse": "Bodega 1",
+                "condition": "Nuevo",
+                "items": [{"sku": "ME-SYNC-01", "category": "ME", "qty": 2, "serials": ["SN-RET", "SN-CHAIN"]}],
+            },
+        )
+        # 2. Venta de SN-RET el día 2
+        Salida.objects.create(
+            id="SAL-0001",
+            data={
+                "id": "SAL-0001",
+                "date": "2026-12-02",
+                "createdAt": "2026-12-02T10:00:00Z",
+                "warehouse": "Bodega 1",
+                "pve": "Local",
+                "items": [{"sku": "ME-SYNC-01", "category": "ME", "qty": 1, "serials": ["SN-RET"]}],
+            },
+        )
+        # 3. Devolución / reingreso de SN-RET el día 5
+        Ingreso.objects.create(
+            id="ING-0002",
+            data={
+                "id": "ING-0002",
+                "date": "2026-12-05",
+                "createdAt": "2026-12-05T15:00:00Z",
+                "warehouse": "Bodega 1",
+                "condition": "Devolución",
+                "items": [{"sku": "ME-SYNC-01", "category": "ME", "qty": 1, "serials": ["SN-RET"]}],
+            },
+        )
+        # 4. Traslados encadenados insertados en BD en orden inverso (B2->B3 antes que B1->B2)
+        Traslado.objects.create(
+            id="TRA-0002",
+            data={
+                "id": "TRA-0002",
+                "date": "2026-12-04",
+                "createdAt": "2026-12-04T12:00:00Z",
+                "originWarehouse": "Bodega 2",
+                "destWarehouse": "Bodega 3",
+                "items": [{"sku": "ME-SYNC-01", "category": "ME", "qty": 1, "serials": ["SN-CHAIN"]}],
+            },
+        )
+        Traslado.objects.create(
+            id="TRA-0001",
+            data={
+                "id": "TRA-0001",
+                "date": "2026-12-03",
+                "createdAt": "2026-12-03T12:00:00Z",
+                "originWarehouse": "Bodega 1",
+                "destWarehouse": "Bodega 2",
+                "items": [{"sku": "ME-SYNC-01", "category": "ME", "qty": 1, "serials": ["SN-CHAIN"]}],
+            },
+        )
+
+        stock, serials = _compute_live_stock_and_serials({"ME-SYNC-01"})
+        self.assertEqual(serials["ME-SYNC-01"]["Bodega 1"], {"SN-RET"})
+        self.assertEqual(stock["ME-SYNC-01"]["Bodega 1"], 1)
+        self.assertEqual(serials["ME-SYNC-01"]["Bodega 2"], set())
+        self.assertEqual(stock["ME-SYNC-01"]["Bodega 2"], 0)
+        self.assertEqual(serials["ME-SYNC-01"]["Bodega 3"], {"SN-CHAIN"})
+        self.assertEqual(stock["ME-SYNC-01"]["Bodega 3"], 1)
+
+    def test_put_and_delete_validations_prevent_qty_serial_drift_and_orphaned_salidas(self):
+        # Crear ingreso válido con 2 seriales
+        put_ok = self.admin_client.put(
+            "/api/ingresos/ING-0010",
+            data=json.dumps({
+                "id": "ING-0010",
+                "date": "2026-12-10",
+                "warehouse": "Bodega Principal",
+                "condition": "Nuevo",
+                "items": [{"sku": "ME-SYNC-01", "category": "ME", "qty": 2, "serials": ["SN-A", "SN-B"]}],
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(put_ok.status_code, 200)
+
+        # Intentar editar ingreso cambiando qty=3 sin agregar serial -> 400
+        put_mismatch = self.admin_client.put(
+            "/api/ingresos/ING-0010",
+            data=json.dumps({
+                "id": "ING-0010",
+                "date": "2026-12-10",
+                "warehouse": "Bodega Principal",
+                "condition": "Nuevo",
+                "items": [{"sku": "ME-SYNC-01", "category": "ME", "qty": 3, "serials": ["SN-A", "SN-B"]}],
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(put_mismatch.status_code, 400)
+
+        # Intentar crear otro ingreso sano duplicando SN-A ya activo -> 409
+        put_dup = self.admin_client.put(
+            "/api/ingresos/ING-0011",
+            data=json.dumps({
+                "id": "ING-0011",
+                "date": "2026-12-11",
+                "warehouse": "Bodega Principal",
+                "condition": "Nuevo",
+                "items": [{"sku": "ME-SYNC-01", "category": "ME", "qty": 1, "serials": ["SN-A"]}],
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(put_dup.status_code, 409)
+
+        # Vender SN-A
+        sell_res = self.admin_client.post(
+            "/api/salidas/create-atomic",
+            data=json.dumps({
+                "idempotency_key": str(uuid.uuid4()),
+                "salida": {
+                    "date": "2026-12-12",
+                    "warehouse": "Bodega Principal",
+                    "pve": "Local",
+                    "items": [{"sku": "ME-SYNC-01", "category": "ME", "qty": 1, "price": 1500000, "serials": ["SN-A"]}],
+                },
+                "factura": self._factura_payload(1),
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(sell_res.status_code, 201)
+        sal_id = sell_res.json()["salida_id"]
+
+        # Intentar eliminar ING-0010 mientras SN-A está vendido en SAL -> 409
+        del_ing = self.admin_client.delete("/api/ingresos/ING-0010")
+        self.assertEqual(del_ing.status_code, 409)
+
+        # Intentar editar ING-0010 marcándolo Dañado mientras SN-A está vendido -> 409
+        dmg_ing = self.admin_client.put(
+            "/api/ingresos/ING-0010",
+            data=json.dumps({
+                "id": "ING-0010",
+                "date": "2026-12-10",
+                "warehouse": "Bodega Principal",
+                "condition": "Dañado",
+                "items": [{"sku": "ME-SYNC-01", "category": "ME", "qty": 2, "serials": ["SN-A", "SN-B"]}],
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(dmg_ing.status_code, 409)
+
+        # Anular la salida debe devolver SN-A a stock y seriales inmediatamente
+        del_sal = self.admin_client.delete(f"/api/salidas/{sal_id}")
+        self.assertEqual(del_sal.status_code, 200)
+        stock, serials = _compute_live_stock_and_serials({"ME-SYNC-01"})
+        self.assertEqual(stock["ME-SYNC-01"]["Bodega Principal"], 2)
+        self.assertEqual(serials["ME-SYNC-01"]["Bodega Principal"], {"SN-A", "SN-B"})
+
+    def test_audit_me_stock_command_dry_run_and_apply(self):
+        Ingreso.objects.create(
+            id="ING-0099",
+            data={
+                "id": "ING-0099",
+                "date": "2026-12-10",
+                "warehouse": " Bodega Principal ",
+                "condition": "Nuevo",
+                "items": [{"sku": "ME-SYNC-01", "category": "ME", "qty": 3, "serials": [" SN-1 ", "SN-2", "SN-3", "SN-4"]}],
+            },
+        )
+
+        # Dry-run no modifica BD
+        out_dry = StringIO()
+        call_command("audit_me_stock", stdout=out_dry)
+        self.assertIn("DRY-RUN", out_dry.getvalue())
+        self.assertEqual(Ingreso.objects.get(id="ING-0099").data["items"][0]["qty"], 3)
+
+        # --apply normaliza espacios y cuadra qty=4
+        out_apply = StringIO()
+        call_command("audit_me_stock", "--apply", "--sku", "ME-SYNC-01", stdout=out_apply)
+        self.assertIn("APLICADO EN BD", out_apply.getvalue())
+        refreshed = Ingreso.objects.get(id="ING-0099").data
+        self.assertEqual(refreshed["warehouse"], "Bodega Principal")
+        self.assertEqual(refreshed["items"][0]["qty"], 4)
+        self.assertEqual(refreshed["items"][0]["serials"], ["SN-1", "SN-2", "SN-3", "SN-4"])
+
 

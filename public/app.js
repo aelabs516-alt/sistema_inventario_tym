@@ -593,69 +593,201 @@ function refreshIconsIn(rootEl) {
 }
 
 // --- CALCULADORES DE INVENTARIO EN TIEMPO REAL ---
-// Calcula el stock físico neto de cada producto agrupado por bodega (memoizado)
-function getInventoryStock() {
+function isDamagedCondition(cond) {
+  return String(cond || "")
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "") === "danado";
+}
+
+function extractDocNumericOrder(docId) {
+  const m = String(docId || "").trim().match(/(\d+)$/);
+  return m ? parseInt(m[1], 10) : 0;
+}
+
+function compareInventoryEvents(a, b) {
+  if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+  if (a.priority !== b.priority) return a.priority - b.priority;
+  if (a.numId !== b.numId) return a.numId - b.numId;
+  return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+}
+
+// Calcula stock neto y seriales disponibles en una sola pasada cronológica determinística.
+// Para productos categoría ME, el stock vendible siempre coincide exactamente con el conteo
+// de seriales sanos disponibles en cada bodega.
+function buildInventorySnapshot() {
   const sig = getStateCountsSignature();
-  if (_stockCacheData && _stockCacheBuiltAtRev === _invCacheRevision && _stockCacheCountsSig === sig) {
-    return _stockCacheData;
+  if (
+    _stockCacheData &&
+    _serialsBaseCache &&
+    _stockCacheBuiltAtRev === _invCacheRevision &&
+    _stockCacheCountsSig === sig &&
+    _serialsBaseBuiltAtRev === _invCacheRevision &&
+    _serialsBaseCountsSig === sig
+  ) {
+    return { stock: _stockCacheData, serials: _serialsBaseCache };
   }
 
   const stock = {}; // Estructura: { sku: { warehouse: qty } }
+  const serials = Object.create(null); // Estructura: { sku: { warehouse: Set<serial> } }
 
-  // Inicializar todo a 0
-  State.products.forEach(p => {
-    stock[p.sku] = {};
-    State.warehouses.forEach(w => {
-      stock[p.sku][w] = 0;
+  const ensureBucket = (sku, wh) => {
+    if (!sku || !wh) return null;
+    if (!stock[sku]) stock[sku] = {};
+    if (stock[sku][wh] === undefined) stock[sku][wh] = 0;
+    if (!serials[sku]) serials[sku] = Object.create(null);
+    if (!serials[sku][wh]) serials[sku][wh] = new Set();
+    return serials[sku][wh];
+  };
+
+  // Inicializar productos y bodegas conocidos en 0
+  (State.products || []).forEach(p => {
+    if (!p || !p.sku) return;
+    const sku = String(p.sku).trim();
+    if (!stock[sku]) stock[sku] = {};
+    (State.warehouses || []).forEach(w => {
+      const wh = String(w || "").trim();
+      if (wh && stock[sku][wh] === undefined) stock[sku][wh] = 0;
     });
   });
 
-  // Helper para inicializar skus huérfanos
-  const ensureSku = (sku, wh) => {
+  // Unificar movimientos en línea cronológica idéntica al backend
+  const events = [];
+  (State.ingresos || []).forEach(doc => {
+    if (!doc) return;
+    events.push({
+      date: String(doc.date || "").trim().slice(0, 10),
+      createdAt: String(doc.createdAt || "").trim(),
+      priority: 0,
+      numId: extractDocNumericOrder(doc.id),
+      id: String(doc.id || ""),
+      kind: "ingreso",
+      doc
+    });
+  });
+  (State.traslados || []).forEach(doc => {
+    if (!doc) return;
+    events.push({
+      date: String(doc.date || "").trim().slice(0, 10),
+      createdAt: String(doc.createdAt || "").trim(),
+      priority: 1,
+      numId: extractDocNumericOrder(doc.id),
+      id: String(doc.id || ""),
+      kind: "traslado",
+      doc
+    });
+  });
+  (State.salidas || []).forEach(doc => {
+    if (!doc) return;
+    events.push({
+      date: String(doc.date || "").trim().slice(0, 10),
+      createdAt: String(doc.createdAt || "").trim(),
+      priority: 2,
+      numId: extractDocNumericOrder(doc.id),
+      id: String(doc.id || ""),
+      kind: "salida",
+      doc
+    });
+  });
+
+  events.sort(compareInventoryEvents);
+
+  events.forEach(ev => {
+    const doc = ev.doc;
+    if (!doc || !Array.isArray(doc.items)) return;
+
+    if (ev.kind === "ingreso") {
+      const wh = String(doc.warehouse || "").trim();
+      if (!wh || isDamagedCondition(doc.condition)) return; // Excluye dañados de stock Y seriales
+      doc.items.forEach(item => {
+        if (!item) return;
+        const sku = String(item.sku || "").trim();
+        if (!sku) return;
+        const set = ensureBucket(sku, wh);
+        stock[sku][wh] += parseInt(item.qty || 0, 10) || 0;
+        if (Array.isArray(item.serials)) {
+          item.serials.forEach(s => {
+            const sc = String(s || "").trim();
+            if (sc) set.add(sc);
+          });
+        }
+      });
+    } else if (ev.kind === "traslado") {
+      const orig = String(doc.originWarehouse || "").trim();
+      const dest = String(doc.destWarehouse || "").trim();
+      doc.items.forEach(item => {
+        if (!item) return;
+        const sku = String(item.sku || "").trim();
+        if (!sku) return;
+        const qty = parseInt(item.qty || 0, 10) || 0;
+        if (orig) {
+          const origSet = ensureBucket(sku, orig);
+          stock[sku][orig] -= qty;
+          if (Array.isArray(item.serials)) {
+            item.serials.forEach(s => {
+              const sc = String(s || "").trim();
+              if (sc) origSet.delete(sc);
+            });
+          }
+        }
+        if (dest) {
+          const destSet = ensureBucket(sku, dest);
+          stock[sku][dest] += qty;
+          if (Array.isArray(item.serials)) {
+            item.serials.forEach(s => {
+              const sc = String(s || "").trim();
+              if (sc) destSet.add(sc);
+            });
+          }
+        }
+      });
+    } else if (ev.kind === "salida") {
+      const docWh = String(doc.warehouse || "").trim();
+      doc.items.forEach(item => {
+        if (!item) return;
+        const sku = String(item.sku || "").trim();
+        const wh = docWh || String(item.warehouse || "").trim();
+        if (!sku || !wh) return;
+        const set = ensureBucket(sku, wh);
+        stock[sku][wh] -= parseInt(item.qty || 0, 10) || 0;
+        if (Array.isArray(item.serials)) {
+          item.serials.forEach(s => {
+            const sc = String(s || "").trim();
+            if (sc) set.delete(sc);
+          });
+        }
+      });
+    }
+  });
+
+  // Fuente única de verdad para productos ME: stock vendible = cantidad exacta de seriales sanos disponibles
+  (State.products || []).forEach(p => {
+    if (!p || !p.sku || p.category !== "ME") return;
+    const sku = String(p.sku).trim();
+    const whNames = new Set([
+      ...Object.keys(stock[sku] || {}),
+      ...Object.keys(serials[sku] || {})
+    ]);
     if (!stock[sku]) stock[sku] = {};
-    if (stock[sku][wh] === undefined) stock[sku][wh] = 0;
-  };
-
-  // Procesar ingresos
-  State.ingresos.forEach(doc => {
-    const wh = doc.warehouse;
-    if (doc.items && doc.condition !== "Dañado") { // Solo suma stock sano
-      doc.items.forEach(item => {
-        ensureSku(item.sku, wh);
-        stock[item.sku][wh] += parseInt(item.qty || 0);
-      });
-    }
-  });
-
-  // Procesar traslados
-  State.traslados.forEach(doc => {
-    const orig = doc.originWarehouse;
-    const dest = doc.destWarehouse;
-    if (doc.items) {
-      doc.items.forEach(item => {
-        ensureSku(item.sku, orig);
-        ensureSku(item.sku, dest);
-        stock[item.sku][orig] -= parseInt(item.qty || 0);
-        stock[item.sku][dest] += parseInt(item.qty || 0);
-      });
-    }
-  });
-
-  // Procesar salidas
-  State.salidas.forEach(doc => {
-    const wh = doc.warehouse;
-    if (doc.items) {
-      doc.items.forEach(item => {
-        ensureSku(item.sku, wh);
-        stock[item.sku][wh] -= parseInt(item.qty || 0);
-      });
-    }
+    whNames.forEach(wh => {
+      stock[sku][wh] = serials[sku]?.[wh] ? serials[sku][wh].size : 0;
+    });
   });
 
   _stockCacheData = stock;
   _stockCacheBuiltAtRev = _invCacheRevision;
   _stockCacheCountsSig = sig;
-  return stock;
+  _serialsBaseCache = serials;
+  _serialsBaseBuiltAtRev = _invCacheRevision;
+  _serialsBaseCountsSig = sig;
+  return { stock, serials };
+}
+
+// Calcula el stock físico neto de cada producto agrupado por bodega (memoizado)
+function getInventoryStock() {
+  return buildInventorySnapshot().stock;
 }
 
 // --- CURRENCY & CBM HELPERS ---
@@ -2074,7 +2206,12 @@ function renderWarehouseList() {
 
         // Update past records
         State.ingresos.forEach(doc => { if (doc.warehouse === oldName) doc.warehouse = cleanNewName; });
-        State.salidas.forEach(doc => { if (doc.warehouse === oldName) doc.warehouse = cleanNewName; });
+        State.salidas.forEach(doc => {
+          if (doc.warehouse === oldName) doc.warehouse = cleanNewName;
+          if (Array.isArray(doc.items)) {
+            doc.items.forEach(it => { if (it && it.warehouse === oldName) it.warehouse = cleanNewName; });
+          }
+        });
         State.traslados.forEach(doc => {
           if (doc.originWarehouse === oldName) doc.originWarehouse = cleanNewName;
           if (doc.destWarehouse === oldName) doc.destWarehouse = cleanNewName;
@@ -2465,7 +2602,7 @@ function renderEntryItemsTable() {
 }
 
 // Submit Procesar Ingreso
-document.getElementById("form-stock-entry").addEventListener("submit", (e) => {
+document.getElementById("form-stock-entry").addEventListener("submit", async (e) => {
   e.preventDefault();
   if (currentEntryItems.length === 0) {
     showCustomAlert("Debe agregar al menos un producto a la lista de ingresos.");
@@ -2473,7 +2610,7 @@ document.getElementById("form-stock-entry").addEventListener("submit", (e) => {
   }
 
   const date = document.getElementById("entry-date").value;
-  const warehouse = document.getElementById("entry-warehouse").value;
+  const warehouse = String(document.getElementById("entry-warehouse").value || "").trim();
   const condition = document.getElementById("entry-condition").value;
   const notes = document.getElementById("entry-notes").value.trim();
 
@@ -2481,12 +2618,43 @@ document.getElementById("form-stock-entry").addEventListener("submit", (e) => {
   const folioNum = getNextFolio(State.ingresos);
   const id = `ING-${folioNum}`;
 
-  // Guardar documento
-  State.ingresos.push({ id, date, warehouse, condition, notes, items: [...currentEntryItems] });
-  State.save();
-  updateSummaryWidget();
-  resetStockEntryForm();
-  showCustomAlert(`Documento de Ingreso ${id} procesado con éxito.`);
+  const newDoc = {
+    id,
+    date,
+    warehouse,
+    condition,
+    notes,
+    createdAt: new Date().toISOString(),
+    items: currentEntryItems.map(it => ({
+      ...it,
+      sku: String(it.sku || "").trim(),
+      serials: Array.isArray(it.serials) ? it.serials.map(s => String(s || "").trim()).filter(Boolean) : []
+    }))
+  };
+
+  _activeTransactionalWrites++;
+  try {
+    const res = await fetch(`/api/ingresos/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(newDoc)
+    });
+    const resData = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showCustomAlert(resData.error || "No fue posible guardar el documento de ingreso en el servidor.", "error");
+      return;
+    }
+    upsertStateRecord("ingresos", newDoc, "id");
+    updateSummaryWidget();
+    resetStockEntryForm();
+    showCustomAlert(`Documento de Ingreso ${id} procesado con éxito.`);
+  } catch (err) {
+    console.error("Error guardando ingreso:", err);
+    showCustomAlert("Error de conexión al guardar el documento de ingreso.", "error");
+  } finally {
+    _activeTransactionalWrites = Math.max(0, _activeTransactionalWrites - 1);
+  }
 });
 
 
@@ -3031,12 +3199,33 @@ document.getElementById("exit-product-select").onchange = function() {
   const stockBadge = document.getElementById("exit-badge-stock");
 
   if (p && globalWh) {
+    const cleanSku = String(p.sku || "").trim();
+    const cleanWh = String(globalWh || "").trim();
     catBadge.textContent = p.category;
     catBadge.style.background = "var(--accent-teal)";
     catBadge.style.color = "#fff";
     const stockData = getInventoryStock();
-    const stockQty = stockData[p.sku]?.[globalWh] || 0;
-    stockBadge.textContent = `Stock: ${stockQty} uds`;
+    const skuStockMap = stockData[cleanSku] || {};
+    const stockQty = skuStockMap[cleanWh] || 0;
+
+    const otherWhEntries = Object.entries(skuStockMap).filter(([w, q]) => w !== cleanWh && q > 0);
+    const otherWhTotal = otherWhEntries.reduce((sum, [, q]) => sum + q, 0);
+
+    stockBadge.textContent = otherWhTotal > 0
+      ? `Stock: ${stockQty} uds (+${otherWhTotal} otras bod.)`
+      : `Stock: ${stockQty} uds`;
+
+    const tooltipLines = [`${cleanWh}: ${stockQty} uds`];
+    if (p.category === "ME") {
+      const availInWh = getAvailableSerials(cleanSku, cleanWh);
+      if (availInWh.length > 0) {
+        tooltipLines.push(`Seriales en ${cleanWh}: ${availInWh.join(", ")}`);
+      }
+    }
+    if (otherWhEntries.length > 0) {
+      tooltipLines.push("Otras bodegas: " + otherWhEntries.map(([w, q]) => `${w} (${q})`).join(", "));
+    }
+    stockBadge.title = tooltipLines.join("\n");
     
     // Responsive dynamic styling for stock badge
     const isDarkMode = document.body.classList.contains("dark-mode");
@@ -3050,6 +3239,7 @@ document.getElementById("exit-product-select").onchange = function() {
   } else {
     catBadge.textContent = "—"; catBadge.style.background = ""; catBadge.style.color = "";
     stockBadge.textContent = "Stock: —"; stockBadge.style.background = ""; stockBadge.style.color = "";
+    stockBadge.title = "";
   }
 };
 
@@ -3563,6 +3753,7 @@ function resetStockTransferForm() {
 
   // Selects
   const originWh = document.getElementById("transfer-origin-wh");
+  originWh.dataset.prevOrigin = "";
   originWh.innerHTML = `<option value="">Seleccione origen...</option>` + 
     State.warehouses.map(w => `<option value="${w}">${w}</option>`).join("");
 
@@ -3588,6 +3779,12 @@ document.getElementById("transfer-origin-wh").onchange = function() {
   const originVal = this.value;
   const destWh = document.getElementById("transfer-dest-wh");
   const destVal = destWh.value;
+
+  if (this.dataset.prevOrigin && this.dataset.prevOrigin !== originVal && currentTransferItems.length > 0) {
+    currentTransferItems = [];
+    renderTransferItemsTable();
+  }
+  this.dataset.prevOrigin = originVal;
 
   destWh.innerHTML = `<option value="">Seleccione destino...</option>` + 
     State.warehouses
@@ -3703,7 +3900,7 @@ function renderTransferItemsTable() {
 }
 
 // Submit Procesar Traslado (Creación / Modificación)
-document.getElementById("form-stock-transfer").addEventListener("submit", (e) => {
+document.getElementById("form-stock-transfer").addEventListener("submit", async (e) => {
   e.preventDefault();
   if (currentTransferItems.length === 0) {
     showCustomAlert("Agregue al menos un producto a trasladar.");
@@ -3711,8 +3908,8 @@ document.getElementById("form-stock-transfer").addEventListener("submit", (e) =>
   }
 
   const date = document.getElementById("transfer-date").value;
-  const origin = document.getElementById("transfer-origin-wh").value;
-  const dest = document.getElementById("transfer-dest-wh").value;
+  const origin = String(document.getElementById("transfer-origin-wh").value || "").trim();
+  const dest = String(document.getElementById("transfer-dest-wh").value || "").trim();
   const editId = document.getElementById("transfer-edit-id").value;
 
   if (origin === dest) {
@@ -3720,24 +3917,44 @@ document.getElementById("form-stock-transfer").addEventListener("submit", (e) =>
     return;
   }
 
-  if (editId) {
-    // Si estamos editando, actualizamos el traslado existente
-    const index = State.traslados.findIndex(t => t.id === editId);
-    if (index > -1) {
-      State.traslados[index] = { id: editId, date, originWarehouse: origin, destWarehouse: dest, items: [...currentTransferItems] };
-      showCustomAlert(`Traslado ${editId} modificado con éxito.`);
-    }
-  } else {
-    // Creación normal
-    const folioNum = getNextFolio(State.traslados);
-    const id = `TRA-${folioNum}`;
-    State.traslados.push({ id, date, originWarehouse: origin, destWarehouse: dest, items: [...currentTransferItems] });
-    showCustomAlert(`Documento de Traslado ${id} creado con éxito.`);
-  }
+  const existingTransfer = editId ? State.traslados.find(t => t.id === editId) : null;
+  const id = editId || `TRA-${getNextFolio(State.traslados)}`;
+  const transferDoc = {
+    id,
+    date,
+    originWarehouse: origin,
+    destWarehouse: dest,
+    createdAt: existingTransfer?.createdAt || new Date().toISOString(),
+    items: currentTransferItems.map(it => ({
+      ...it,
+      sku: String(it.sku || "").trim(),
+      serials: Array.isArray(it.serials) ? it.serials.map(s => String(s || "").trim()).filter(Boolean) : []
+    }))
+  };
 
-  State.save();
-  updateSummaryWidget();
-  resetStockTransferForm();
+  _activeTransactionalWrites++;
+  try {
+    const res = await fetch(`/api/traslados/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(transferDoc)
+    });
+    const resData = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showCustomAlert(resData.error || "No fue posible guardar el traslado en el servidor.", "error");
+      return;
+    }
+    upsertStateRecord("traslados", transferDoc, "id");
+    updateSummaryWidget();
+    resetStockTransferForm();
+    showCustomAlert(editId ? `Traslado ${id} modificado con éxito.` : `Documento de Traslado ${id} creado con éxito.`);
+  } catch (err) {
+    console.error("Error guardando traslado:", err);
+    showCustomAlert("Error de conexión al guardar el traslado.", "error");
+  } finally {
+    _activeTransactionalWrites = Math.max(0, _activeTransactionalWrites - 1);
+  }
 });
 
 
@@ -4178,13 +4395,17 @@ function renderStockBasicTable() {
   const frag = document.createDocumentFragment();
 
   productsToDisplay.forEach(p => {
+    const consolidatedWarehouses = isConsolidated
+      ? Array.from(new Set([...State.warehouses, ...Object.keys(stockData[p.sku] || {})]))
+      : warehousesToList;
+
     let serialsTitle = "";
     if (p.category === "ME") {
       let serialsList = [];
-      warehousesToList.forEach(w => {
+      consolidatedWarehouses.forEach(w => {
         const avail = getAvailableSerials(p.sku, w);
         if (avail.length > 0) {
-          if (isConsolidated && warehousesToList.length > 1) {
+          if (isConsolidated && consolidatedWarehouses.length > 1) {
              serialsList.push(`[${w}] ` + avail.join(", "));
           } else {
              serialsList.push(avail.join(", "));
@@ -4200,7 +4421,7 @@ function renderStockBasicTable() {
 
     let htmlStock = "";
     if (isConsolidated) {
-      const totalStock = State.warehouses.reduce((sum, w) => sum + (stockData[p.sku]?.[w] || 0), 0);
+      const totalStock = consolidatedWarehouses.reduce((sum, w) => sum + (stockData[p.sku]?.[w] || 0), 0);
       htmlStock = `<span class="badge ${totalStock > 0 ? 'badge-primary' : 'badge-danger'} font-md" ${serialsTitle}>${totalStock}</span>`;
     } else {
       let lines = [];
@@ -5128,6 +5349,7 @@ document.getElementById("form-import-general-xls").addEventListener("submit", (e
         Object.values(docs).forEach(doc => {
           const folioNum = getNextFolio(State.ingresos);
           doc.id = `ING-XLS-${folioNum}`;
+          doc.createdAt = new Date().toISOString();
           State.ingresos.push(doc);
         });
 
@@ -5914,10 +6136,17 @@ function renderDocumentsHistory() {
       }
 
       if (await showCustomConfirm(confirmMsg)) {
-        if (type === "Facturación" || type === "Facturacion" || type === "Salida") {
-          const endpoint = (type === "Salida") ? "salidas" : "facturacion";
+        const directEndpointMap = {
+          "Facturación": "facturacion",
+          "Facturacion": "facturacion",
+          "Salida": "salidas",
+          "Ingreso": "ingresos",
+          "Traslado": "traslados"
+        };
+        const directEndpoint = directEndpointMap[type];
+        if (directEndpoint) {
           try {
-            const delRes = await fetch(`/api/${endpoint}/${encodeURIComponent(id)}`, {
+            const delRes = await fetch(`/api/${directEndpoint}/${encodeURIComponent(id)}`, {
               method: "DELETE",
               credentials: "same-origin"
             });
@@ -5926,18 +6155,14 @@ function renderDocumentsHistory() {
               showCustomAlert(errJson.error || "No fue posible eliminar el documento en el servidor.", "error");
               return;
             }
-            removeStateRecord(endpoint, id, "id");
+            removeStateRecord(directEndpoint, id, "id");
           } catch (delErr) {
             console.error("Error eliminando documento:", delErr);
             showCustomAlert("Error de red al intentar eliminar el documento.", "error");
             return;
           }
         } else {
-          if (type === "Ingreso") {
-            State.ingresos = State.ingresos.filter(d => d.id !== id);
-          } else if (type === "Traslado") {
-            State.traslados = State.traslados.filter(d => d.id !== id);
-          } else if (type === "Reserva") {
+          if (type === "Reserva") {
             State.reservas = State.reservas.filter(d => d.id !== id);
           } else if (type === "Rótulo" || type === "Rotulo") {
             State.rotulos = State.rotulos.filter(d => d.id !== id);
@@ -5947,6 +6172,8 @@ function renderDocumentsHistory() {
         }
         updateSummaryWidget();
         renderDocumentsHistory();
+        renderStockProjectionsTable();
+        renderStockBasicTable();
       }
     };
   });
@@ -6006,19 +6233,44 @@ function openEditIngresoSerialsListModal(id, type = "Ingreso") {
             showCustomAlert("Ingrese una cantidad válida mayor a 0.");
             return;
           }
-          openAssignSerialsModal(p, targetQty, function(newSerials) {
-            item.qty = targetQty;
-            item.serials = newSerials;
+          openAssignSerialsModal(p, targetQty, async function(newSerials) {
+            const endpoint = isSalida ? "salidas" : "ingresos";
+            const candidateDoc = cloneStateCollection(doc);
+            candidateDoc.items[index].qty = targetQty;
+            candidateDoc.items[index].serials = newSerials.map(s => String(s || "").trim()).filter(Boolean);
             if (isSalida) {
-              doc.ean = doc.items.flatMap(i => i.serials || []).join(", ");
+              candidateDoc.ean = candidateDoc.items.flatMap(i => i.serials || []).join(", ");
             }
-            State.save();
-            updateSummaryWidget();
-            renderDocumentsHistory();
-            renderStockProjectionsTable();
-            renderStockBasicTable();
-            renderDashboardCharts();
-            showCustomAlert("Seriales y cantidad actualizados correctamente.");
+
+            _activeTransactionalWrites++;
+            try {
+              const res = await fetch(`/api/${endpoint}/${encodeURIComponent(doc.id)}`, {
+                method: "PUT",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ ...candidateDoc, _isEdit: true })
+              });
+              const resJson = await res.json().catch(() => ({}));
+              if (!res.ok) {
+                showCustomAlert(resJson.error || "No se pudo actualizar el documento en el servidor.", "error");
+                return;
+              }
+              item.qty = candidateDoc.items[index].qty;
+              item.serials = [...candidateDoc.items[index].serials];
+              if (isSalida) doc.ean = candidateDoc.ean;
+              upsertStateRecord(endpoint, candidateDoc, "id");
+              updateSummaryWidget();
+              renderDocumentsHistory();
+              renderStockProjectionsTable();
+              renderStockBasicTable();
+              renderDashboardCharts();
+              showCustomAlert("Seriales y cantidad actualizados correctamente.");
+            } catch (err) {
+              console.error("Error actualizando seriales del documento:", err);
+              showCustomAlert("Error de conexión al guardar los cambios.", "error");
+            } finally {
+              _activeTransactionalWrites = Math.max(0, _activeTransactionalWrites - 1);
+            }
           }, item.serials || []);
         };
       }
@@ -6031,7 +6283,7 @@ function openEditIngresoSerialsListModal(id, type = "Ingreso") {
 
   const saveBtn = document.getElementById("btn-save-edit-doc-items");
   if (saveBtn) {
-    saveBtn.onclick = function() {
+    saveBtn.onclick = async function() {
       const inputs = tbody.querySelectorAll(".edit-doc-qty-input");
       const newQtys = [];
       for (const inp of inputs) {
@@ -6044,27 +6296,58 @@ function openEditIngresoSerialsListModal(id, type = "Ingreso") {
         newQtys.push({ idx, val });
       }
 
-      newQtys.forEach(({ idx, val }) => {
-        if (doc.items[idx]) {
-          doc.items[idx].qty = val;
-          if (Array.isArray(doc.items[idx].serials) && doc.items[idx].serials.length > val) {
-            doc.items[idx].serials = doc.items[idx].serials.slice(0, val);
-          }
+      const candidateDoc = cloneStateCollection(doc);
+      for (const { idx, val } of newQtys) {
+        const targetItem = candidateDoc.items[idx];
+        if (!targetItem) continue;
+        const prod = State.products.find(pr => pr.sku === targetItem.sku);
+        const isItemMe = (prod ? prod.category : targetItem.category) === "ME";
+        const cleanSerials = Array.isArray(targetItem.serials)
+          ? targetItem.serials.map(s => String(s || "").trim()).filter(Boolean)
+          : [];
+        if (isItemMe && cleanSerials.length !== val) {
+          showCustomAlert(
+            `El producto categoría ME "${targetItem.sku}" tiene ${cleanSerials.length} serial(es) asignados pero la cantidad ingresada es ${val}. ` +
+            `Use el botón "Editar Seriales" para ajustar los seriales antes de guardar.`
+          );
+          return;
         }
-      });
-
-      if (isSalida) {
-        doc.ean = doc.items.flatMap(i => i.serials || []).join(", ");
+        targetItem.qty = val;
+        targetItem.serials = cleanSerials;
       }
 
-      State.save();
-      updateSummaryWidget();
-      renderDocumentsHistory();
-      renderStockProjectionsTable();
-      renderStockBasicTable();
-      renderDashboardCharts();
-      document.getElementById("modal-edit-ingreso-list").classList.add("hidden");
-      showCustomAlert(`✅ Documento ${doc.id} actualizado. Los cambios ya se reflejan en el inventario del sistema.`);
+      if (isSalida) {
+        candidateDoc.ean = candidateDoc.items.flatMap(i => i.serials || []).join(", ");
+      }
+
+      const endpoint = isSalida ? "salidas" : "ingresos";
+      _activeTransactionalWrites++;
+      try {
+        const res = await fetch(`/api/${endpoint}/${encodeURIComponent(doc.id)}`, {
+          method: "PUT",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...candidateDoc, _isEdit: true })
+        });
+        const resJson = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showCustomAlert(resJson.error || "No se pudo actualizar el documento en el servidor.", "error");
+          return;
+        }
+        upsertStateRecord(endpoint, candidateDoc, "id");
+        updateSummaryWidget();
+        renderDocumentsHistory();
+        renderStockProjectionsTable();
+        renderStockBasicTable();
+        renderDashboardCharts();
+        document.getElementById("modal-edit-ingreso-list").classList.add("hidden");
+        showCustomAlert(`✅ Documento ${doc.id} actualizado. Los cambios ya se reflejan en el inventario del sistema.`);
+      } catch (err) {
+        console.error("Error actualizando documento:", err);
+        showCustomAlert("Error de conexión al guardar los cambios del documento.", "error");
+      } finally {
+        _activeTransactionalWrites = Math.max(0, _activeTransactionalWrites - 1);
+      }
     };
   }
   
@@ -9353,80 +9636,29 @@ let serialsTargetQty = 0;
 let serialsCurrentProduct = null;
 
 function buildBaseSerialsIndex() {
-  const sig = getStateCountsSignature();
-  if (_serialsBaseCache && _serialsBaseBuiltAtRev === _invCacheRevision && _serialsBaseCountsSig === sig) {
-    return _serialsBaseCache;
-  }
-
-  const index = Object.create(null); // index[sku][warehouse] = Set<serial>
-  const ensureSet = (sku, wh) => {
-    if (!index[sku]) index[sku] = Object.create(null);
-    if (!index[sku][wh]) index[sku][wh] = new Set();
-    return index[sku][wh];
-  };
-
-  State.ingresos.forEach(doc => {
-    const wh = doc.warehouse;
-    if (!wh || !doc.items) return;
-    doc.items.forEach(item => {
-      if (item.sku && item.serials && item.serials.length) {
-        const set = ensureSet(item.sku, wh);
-        item.serials.forEach(s => set.add(s));
-      }
-    });
-  });
-
-  State.traslados.forEach(doc => {
-    if (!doc.items) return;
-    const orig = doc.originWarehouse;
-    const dest = doc.destWarehouse;
-    doc.items.forEach(item => {
-      if (item.sku && item.serials && item.serials.length) {
-        if (orig && index[item.sku]?.[orig]) {
-          item.serials.forEach(s => index[item.sku][orig].delete(s));
-        }
-        if (dest) {
-          const destSet = ensureSet(item.sku, dest);
-          item.serials.forEach(s => destSet.add(s));
-        }
-      }
-    });
-  });
-
-  State.salidas.forEach(doc => {
-    const wh = doc.warehouse;
-    if (!wh || !doc.items) return;
-    doc.items.forEach(item => {
-      if (item.sku && item.serials && item.serials.length && index[item.sku]?.[wh]) {
-        item.serials.forEach(s => index[item.sku][wh].delete(s));
-      }
-    });
-  });
-
-  _serialsBaseCache = index;
-  _serialsBaseBuiltAtRev = _invCacheRevision;
-  _serialsBaseCountsSig = sig;
-  return index;
+  return buildInventorySnapshot().serials;
 }
 
 function getAvailableSerials(sku, warehouse) {
+  const cleanSku = String(sku || "").trim();
+  const cleanWh = String(warehouse || "").trim();
   const baseIndex = buildBaseSerialsIndex();
-  const baseSet = baseIndex[sku]?.[warehouse];
+  const baseSet = baseIndex[cleanSku]?.[cleanWh];
   if (!baseSet || baseSet.size === 0) return [];
 
   const available = new Set(baseSet);
 
   // Restar items ya añadidos en sesión activa
   currentExitItems.forEach(item => {
-    if (item.warehouse === warehouse && item.sku === sku && item.serials) {
-      item.serials.forEach(s => available.delete(s));
+    if (String(item.warehouse || "").trim() === cleanWh && String(item.sku || "").trim() === cleanSku && item.serials) {
+      item.serials.forEach(s => available.delete(String(s || "").trim()));
     }
   });
   const transferOrigEl = document.getElementById("transfer-origin-wh");
-  const transferOrigWh = transferOrigEl ? transferOrigEl.value : "";
+  const transferOrigWh = transferOrigEl ? String(transferOrigEl.value || "").trim() : "";
   currentTransferItems.forEach(item => {
-    if (transferOrigWh === warehouse && item.sku === sku && item.serials) {
-      item.serials.forEach(s => available.delete(s));
+    if (transferOrigWh === cleanWh && String(item.sku || "").trim() === cleanSku && item.serials) {
+      item.serials.forEach(s => available.delete(String(s || "").trim()));
     }
   });
 

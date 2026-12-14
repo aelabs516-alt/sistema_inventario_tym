@@ -14,6 +14,7 @@ import json
 import random
 import re
 import time
+import unicodedata
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from django.db import IntegrityError, OperationalError, transaction
@@ -344,14 +345,75 @@ def _validate_and_normalize_factura_payload(
     return canonical_type, clean_doc
 
 
-def _compute_live_stock_and_serials(target_skus: Set[str]) -> Tuple[Dict[str, Dict[str, int]], Dict[str, Dict[str, Set[str]]]]:
+def _is_damaged_condition(raw_condition: Any) -> bool:
+    text = str(raw_condition or '').strip().lower()
+    if not text:
+        return False
+    normalized = ''.join(
+        ch for ch in unicodedata.normalize('NFD', text)
+        if unicodedata.category(ch) != 'Mn'
+    )
+    return normalized == 'danado'
+
+
+def _extract_doc_numeric_order(doc_id: Any) -> int:
+    m = re.search(r'(\d+)$', str(doc_id or '').strip())
+    return int(m.group(1)) if m else 0
+
+
+def _inventory_event_sort_key(
+    doc_id: str,
+    data: Dict[str, Any],
+    created_at: Any,
+    kind_priority: int,
+) -> Tuple[str, str, int, int, str]:
+    date_str = str(data.get('date') or '').strip()[:10]
+    raw_created = data.get('createdAt')
+    if raw_created:
+        created_iso = str(raw_created).strip()
+    elif created_at is not None and hasattr(created_at, 'isoformat'):
+        created_iso = created_at.isoformat()
+    else:
+        created_iso = ''
+    return (date_str, created_iso, kind_priority, _extract_doc_numeric_order(doc_id), str(doc_id or ''))
+
+
+def _load_products_catalog_by_sku(target_skus: Optional[Set[str]] = None) -> Dict[str, Dict[str, Any]]:
+    upper_targets = {s.strip().upper() for s in target_skus if str(s or '').strip()} if target_skus is not None else None
+    catalog: Dict[str, Dict[str, Any]] = {}
+    if upper_targets is not None and not upper_targets:
+        return catalog
+    for pid, pdata in Product.objects.only('id', 'data').values_list('id', 'data'):
+        d = pdata if isinstance(pdata, dict) else {}
+        rec_sku = str(d.get('sku') or pid or '').strip().upper()
+        if not rec_sku:
+            continue
+        if upper_targets is None or rec_sku in upper_targets:
+            catalog[rec_sku] = d
+    return catalog
+
+
+def _compute_live_stock_and_serials(
+    target_skus: Optional[Set[str]] = None,
+    exclude_doc: Optional[Tuple[str, str]] = None,
+    catalog_by_sku: Optional[Dict[str, Dict[str, Any]]] = None,
+    sync_me_stock_with_serials: bool = True,
+) -> Tuple[Dict[str, Dict[str, int]], Dict[str, Dict[str, Set[str]]]]:
     """
     Calcula en tiempo real desde la BD el stock neto y seriales disponibles por (sku, bodega)
-    exactamente con las mismas reglas contables del sistema (Ingresos sanos + Traslados - Salidas).
-    Se ejecuta dentro de la transacción con bloqueo para impedir sobreventa o seriales duplicados.
+    mediante reproducción cronológica determinística (Ingresos sanos -> Traslados -> Salidas).
+    - Excluye ingresos con condición 'Dañado' tanto del stock como de los seriales vendibles.
+    - Normaliza espacios en SKU, bodega y seriales.
+    - Para productos categoría ME, sincroniza el stock vendible con el conteo real de seriales
+      disponibles en cada bodega para evitar cualquier desfase con el módulo de Ventas.
     """
-    stock: Dict[str, Dict[str, int]] = {sku: {} for sku in target_skus}
-    serials: Dict[str, Dict[str, Set[str]]] = {sku: {} for sku in target_skus}
+    normalized_targets = (
+        {str(s).strip() for s in target_skus if str(s or '').strip()}
+        if target_skus is not None
+        else None
+    )
+    stock: Dict[str, Dict[str, int]] = {sku: {} for sku in (normalized_targets or set())}
+    serials: Dict[str, Dict[str, Set[str]]] = {sku: {} for sku in (normalized_targets or set())}
 
     def ensure_bucket(sku: str, wh: str):
         if sku not in stock:
@@ -363,84 +425,377 @@ def _compute_live_stock_and_serials(target_skus: Set[str]) -> Tuple[Dict[str, Di
         if wh not in serials[sku]:
             serials[sku][wh] = set()
 
-    for d in Ingreso.objects.only('data').values_list('data', flat=True):
-        if not isinstance(d, dict):
-            continue
-        wh = str(d.get('warehouse') or '').strip()
-        if not wh:
-            continue
-        is_damaged = str(d.get('condition') or '').strip() == 'Dañado'
-        for item in (d.get('items') or []):
-            if not isinstance(item, dict):
-                continue
-            sku = str(item.get('sku') or '').strip()
-            if sku not in target_skus:
-                continue
-            ensure_bucket(sku, wh)
-            if not is_damaged:
-                stock[sku][wh] += int(item.get('qty') or 0)
-            for s in (item.get('serials') or []):
-                s_clean = str(s or '').strip()
-                if s_clean:
-                    serials[sku][wh].add(s_clean)
+    excl_kind = exclude_doc[0] if exclude_doc else None
+    excl_id = str(exclude_doc[1]) if exclude_doc else None
 
-    for d in Traslado.objects.only('data').values_list('data', flat=True):
+    events: List[Tuple[Tuple[str, str, int, int, str], str, Dict[str, Any]]] = []
+
+    for doc_id, d, created_at in Ingreso.objects.only('id', 'data', 'created_at').values_list('id', 'data', 'created_at'):
         if not isinstance(d, dict):
             continue
-        orig = str(d.get('originWarehouse') or '').strip()
-        dest = str(d.get('destWarehouse') or '').strip()
-        for item in (d.get('items') or []):
-            if not isinstance(item, dict):
+        if excl_kind == 'ingresos' and str(doc_id) == excl_id:
+            continue
+        events.append((_inventory_event_sort_key(doc_id, d, created_at, 0), 'ingresos', d))
+
+    for doc_id, d, created_at in Traslado.objects.only('id', 'data', 'created_at').values_list('id', 'data', 'created_at'):
+        if not isinstance(d, dict):
+            continue
+        if excl_kind == 'traslados' and str(doc_id) == excl_id:
+            continue
+        events.append((_inventory_event_sort_key(doc_id, d, created_at, 1), 'traslados', d))
+
+    for doc_id, d, created_at in Salida.objects.only('id', 'data', 'created_at').values_list('id', 'data', 'created_at'):
+        if not isinstance(d, dict):
+            continue
+        if excl_kind == 'salidas' and str(doc_id) == excl_id:
+            continue
+        events.append((_inventory_event_sort_key(doc_id, d, created_at, 2), 'salidas', d))
+
+    events.sort(key=lambda entry: entry[0])
+
+    seen_skus: Set[str] = set(normalized_targets or set())
+
+    for _, kind, d in events:
+        if kind == 'ingresos':
+            wh = str(d.get('warehouse') or '').strip()
+            if not wh or _is_damaged_condition(d.get('condition')):
                 continue
-            sku = str(item.get('sku') or '').strip()
-            if sku not in target_skus:
-                continue
-            qty = int(item.get('qty') or 0)
-            if orig:
-                ensure_bucket(sku, orig)
-                stock[sku][orig] -= qty
-                for s in (item.get('serials') or []):
-                    serials[sku][orig].discard(str(s or '').strip())
-            if dest:
-                ensure_bucket(sku, dest)
-                stock[sku][dest] += qty
+            for item in (d.get('items') or []):
+                if not isinstance(item, dict):
+                    continue
+                sku = str(item.get('sku') or '').strip()
+                if not sku or (normalized_targets is not None and sku not in normalized_targets):
+                    continue
+                seen_skus.add(sku)
+                ensure_bucket(sku, wh)
+                stock[sku][wh] += int(item.get('qty') or 0)
                 for s in (item.get('serials') or []):
                     s_clean = str(s or '').strip()
                     if s_clean:
-                        serials[sku][dest].add(s_clean)
+                        serials[sku][wh].add(s_clean)
 
-    for d in Salida.objects.only('data').values_list('data', flat=True):
-        if not isinstance(d, dict):
-            continue
-        doc_wh = str(d.get('warehouse') or '').strip()
-        for item in (d.get('items') or []):
-            if not isinstance(item, dict):
-                continue
-            sku = str(item.get('sku') or '').strip()
-            if sku not in target_skus:
-                continue
-            wh = str(doc_wh or item.get('warehouse') or '').strip()
-            if not wh:
-                continue
-            ensure_bucket(sku, wh)
-            stock[sku][wh] -= int(item.get('qty') or 0)
-            for s in (item.get('serials') or []):
-                serials[sku][wh].discard(str(s or '').strip())
+        elif kind == 'traslados':
+            orig = str(d.get('originWarehouse') or '').strip()
+            dest = str(d.get('destWarehouse') or '').strip()
+            for item in (d.get('items') or []):
+                if not isinstance(item, dict):
+                    continue
+                sku = str(item.get('sku') or '').strip()
+                if not sku or (normalized_targets is not None and sku not in normalized_targets):
+                    continue
+                seen_skus.add(sku)
+                qty = int(item.get('qty') or 0)
+                if orig:
+                    ensure_bucket(sku, orig)
+                    stock[sku][orig] -= qty
+                    for s in (item.get('serials') or []):
+                        s_clean = str(s or '').strip()
+                        if s_clean:
+                            serials[sku][orig].discard(s_clean)
+                if dest:
+                    ensure_bucket(sku, dest)
+                    stock[sku][dest] += qty
+                    for s in (item.get('serials') or []):
+                        s_clean = str(s or '').strip()
+                        if s_clean:
+                            serials[sku][dest].add(s_clean)
+
+        elif kind == 'salidas':
+            doc_wh = str(d.get('warehouse') or '').strip()
+            for item in (d.get('items') or []):
+                if not isinstance(item, dict):
+                    continue
+                sku = str(item.get('sku') or '').strip()
+                if not sku or (normalized_targets is not None and sku not in normalized_targets):
+                    continue
+                wh = str(doc_wh or item.get('warehouse') or '').strip()
+                if not wh:
+                    continue
+                seen_skus.add(sku)
+                ensure_bucket(sku, wh)
+                stock[sku][wh] -= int(item.get('qty') or 0)
+                for s in (item.get('serials') or []):
+                    s_clean = str(s or '').strip()
+                    if s_clean:
+                        serials[sku][wh].discard(s_clean)
+
+    if sync_me_stock_with_serials and seen_skus:
+        catalog = catalog_by_sku if catalog_by_sku is not None else _load_products_catalog_by_sku(seen_skus)
+        for sku in seen_skus:
+            prod = catalog.get(sku.upper(), {})
+            if str(prod.get('category') or '').strip() == 'ME':
+                all_whs = set(stock.get(sku, {}).keys()) | set(serials.get(sku, {}).keys())
+                for wh in all_whs:
+                    ensure_bucket(sku, wh)
+                    stock[sku][wh] = len(serials[sku][wh])
 
     return stock, serials
 
 
-def _load_products_catalog_by_sku(target_skus: Set[str]) -> Dict[str, Dict[str, Any]]:
-    upper_targets = {s.upper() for s in target_skus if s}
-    catalog: Dict[str, Dict[str, Any]] = {}
-    if not upper_targets:
-        return catalog
-    for pid, pdata in Product.objects.only('id', 'data').values_list('id', 'data'):
-        d = pdata if isinstance(pdata, dict) else {}
-        rec_sku = str(d.get('sku') or pid or '').strip().upper()
-        if rec_sku in upper_targets:
-            catalog[rec_sku] = d
-    return catalog
+def validate_inventory_document_mutation(
+    resource_name: str,
+    doc_id: str,
+    data: Dict[str, Any],
+    existing_obj: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Normaliza y valida consistencia de stock y seriales ME en mutaciones directas (POST/PUT)
+    sobre ingresos, traslados y salidas para impedir que vuelvan a desfasarse qty y serials.
+    """
+    if resource_name not in ('ingresos', 'traslados', 'salidas') or not isinstance(data, dict):
+        return data
+
+    normalized = dict(data)
+    for wh_key in ('warehouse', 'originWarehouse', 'destWarehouse'):
+        if wh_key in normalized and isinstance(normalized[wh_key], str):
+            normalized[wh_key] = normalized[wh_key].strip()
+
+    if existing_obj is None and resource_name in ('ingresos', 'traslados') and not normalized.get('createdAt'):
+        normalized['createdAt'] = timezone.now().isoformat()
+    elif existing_obj is not None and isinstance(existing_obj.data, dict):
+        if existing_obj.data.get('createdAt') and not normalized.get('createdAt'):
+            normalized['createdAt'] = existing_obj.data['createdAt']
+
+    raw_items = normalized.get('items')
+    if not isinstance(raw_items, list):
+        return normalized
+
+    target_skus: Set[str] = set()
+    for it in raw_items:
+        if isinstance(it, dict):
+            sku = str(it.get('sku') or '').strip()
+            if sku:
+                target_skus.add(sku)
+
+    if existing_obj is not None and isinstance(existing_obj.data, dict):
+        for it in (existing_obj.data.get('items') or []):
+            if isinstance(it, dict):
+                sku = str(it.get('sku') or '').strip()
+                if sku:
+                    target_skus.add(sku)
+
+    catalog = _load_products_catalog_by_sku(target_skus)
+
+    clean_items: List[Dict[str, Any]] = []
+    me_serials_in_doc: Dict[str, List[str]] = {}
+    me_qty_by_sku: Dict[str, int] = {}
+
+    for idx, it in enumerate(raw_items):
+        if not isinstance(it, dict):
+            raise BillingValidationError(f"El ítem #{idx + 1} del documento {doc_id} es inválido.")
+        sku = str(it.get('sku') or '').strip()
+        if not sku:
+            raise BillingValidationError(f"El ítem #{idx + 1} del documento {doc_id} no tiene SKU.")
+        try:
+            qty = int(it.get('qty') or 0)
+        except (TypeError, ValueError):
+            qty = 0
+        if qty < 1:
+            raise BillingValidationError(f"La cantidad para el SKU '{sku}' debe ser mayor a 0.")
+
+        prod = catalog.get(sku.upper(), {})
+        authoritative_cat = str(prod.get('category') or it.get('category') or '').strip()
+        raw_serials = [str(s).strip() for s in (it.get('serials') or []) if str(s).strip()]
+
+        if len(raw_serials) != len(set(raw_serials)):
+            raise BillingValidationError(f"Hay seriales repetidos en el ítem '{sku}' del documento {doc_id}.")
+
+        if authoritative_cat == 'ME':
+            if len(raw_serials) != qty:
+                raise BillingValidationError(
+                    f"El producto categoría ME '{sku}' requiere exactamente {qty} serial(es) únicos "
+                    f"(recibidos: {len(raw_serials)}). Ajuste los seriales antes de guardar."
+                )
+            bucket = me_serials_in_doc.setdefault(sku, [])
+            for s in raw_serials:
+                if s in bucket:
+                    raise BillingValidationError(
+                        f"El serial '{s}' está duplicado dentro del mismo documento {doc_id} para '{sku}'."
+                    )
+                bucket.append(s)
+            me_qty_by_sku[sku] = me_qty_by_sku.get(sku, 0) + qty
+
+        clean_it = dict(it)
+        clean_it['sku'] = sku
+        clean_it['qty'] = qty
+        if authoritative_cat:
+            clean_it['category'] = authoritative_cat
+        if isinstance(clean_it.get('warehouse'), str):
+            clean_it['warehouse'] = clean_it['warehouse'].strip()
+        clean_it['serials'] = raw_serials
+        clean_items.append(clean_it)
+
+    normalized['items'] = clean_items
+
+    if resource_name == 'traslados':
+        orig = str(normalized.get('originWarehouse') or '').strip()
+        dest = str(normalized.get('destWarehouse') or '').strip()
+        if orig and dest and orig == dest:
+            raise BillingValidationError("Las bodegas de origen y destino del traslado deben ser diferentes.")
+
+    if not me_serials_in_doc and existing_obj is None:
+        return normalized
+
+    exclude_ref = (resource_name, str(existing_obj.id)) if existing_obj is not None else None
+    live_stock, live_serials = _compute_live_stock_and_serials(
+        target_skus,
+        exclude_doc=exclude_ref,
+        catalog_by_sku=catalog,
+    )
+
+    if resource_name == 'ingresos':
+        is_damaged = _is_damaged_condition(normalized.get('condition'))
+        # 1. Al ingresar sano, evitar duplicar seriales que ya están activos en inventario
+        if not is_damaged:
+            for sku, req_serials in me_serials_in_doc.items():
+                active_by_wh = live_serials.get(sku, {})
+                duplicates = []
+                for s in req_serials:
+                    for wh_name, s_set in active_by_wh.items():
+                        if s in s_set:
+                            duplicates.append(f"{s} (ya en {wh_name})")
+                            break
+                if duplicates:
+                    raise ConcurrencyConflictError(
+                        f"No se puede registrar el ingreso: serial(es) ya activos en stock para '{sku}': {', '.join(duplicates)}."
+                    )
+
+        # 2. Al editar un ingreso existente, impedir retirar/dañar seriales ya vendidos en una Salida
+        if existing_obj is not None and isinstance(existing_obj.data, dict):
+            old_damaged = _is_damaged_condition(existing_obj.data.get('condition'))
+            if not old_damaged:
+                old_serials_by_sku: Dict[str, Set[str]] = {}
+                for old_it in (existing_obj.data.get('items') or []):
+                    if not isinstance(old_it, dict):
+                        continue
+                    o_sku = str(old_it.get('sku') or '').strip()
+                    if str(catalog.get(o_sku.upper(), {}).get('category') or old_it.get('category') or '').strip() != 'ME':
+                        continue
+                    for s in (old_it.get('serials') or []):
+                        sc = str(s).strip()
+                        if sc:
+                            old_serials_by_sku.setdefault(o_sku, set()).add(sc)
+
+                removed_by_sku: Dict[str, Set[str]] = {}
+                for o_sku, old_set in old_serials_by_sku.items():
+                    new_set = set() if is_damaged else set(me_serials_in_doc.get(o_sku, []))
+                    diff = old_set - new_set
+                    if diff:
+                        removed_by_sku[o_sku] = diff
+
+                if removed_by_sku:
+                    conflicts = _find_salidas_using_serials(removed_by_sku)
+                    if conflicts:
+                        raise ConcurrencyConflictError(
+                            "No se puede retirar o marcar como dañado serial(es) ya despachados: "
+                            + "; ".join(conflicts)
+                            + ". Anule o edite primero la(s) salida(s) asociada(s)."
+                        )
+
+    elif resource_name == 'traslados':
+        orig = str(normalized.get('originWarehouse') or '').strip()
+        if orig:
+            for sku, req_serials in me_serials_in_doc.items():
+                avail_set = live_serials.get(sku, {}).get(orig, set())
+                missing = [s for s in req_serials if s not in avail_set]
+                if missing:
+                    raise ConcurrencyConflictError(
+                        f"No se puede trasladar desde '{orig}': serial(es) no disponibles para '{sku}': {', '.join(missing)}."
+                    )
+
+    elif resource_name == 'salidas' and existing_obj is not None:
+        doc_wh = str(normalized.get('warehouse') or '').strip()
+        for sku, req_serials in me_serials_in_doc.items():
+            wh = doc_wh
+            if not wh:
+                for it in clean_items:
+                    if it['sku'] == sku and it.get('warehouse'):
+                        wh = str(it['warehouse']).strip()
+                        break
+            avail_set = live_serials.get(sku, {}).get(wh, set())
+            missing = [s for s in req_serials if s not in avail_set]
+            if missing:
+                raise ConcurrencyConflictError(
+                    f"No se puede actualizar la salida en '{wh}': serial(es) no disponibles para '{sku}': {', '.join(missing)}."
+                )
+        # Mantener campo ean coherente con los seriales ME editados
+        me_all_serials = [
+            s for it in clean_items if it.get('category') == 'ME' for s in (it.get('serials') or [])
+        ]
+        if me_all_serials:
+            tm_barcodes = [
+                str(catalog.get(it['sku'].upper(), {}).get('barcode') or '').strip()
+                for it in clean_items
+                if it.get('category') == 'T&M'
+            ]
+            combined = list(dict.fromkeys([*me_all_serials, *[b for b in tm_barcodes if b]]))
+            normalized['ean'] = ', '.join(combined)
+
+    return normalized
+
+
+def _find_salidas_using_serials(serials_by_sku: Dict[str, Set[str]]) -> List[str]:
+    conflicts: List[str] = []
+    if not serials_by_sku:
+        return conflicts
+    for sal_id, sdata in Salida.objects.only('id', 'data').values_list('id', 'data'):
+        if not isinstance(sdata, dict):
+            continue
+        for it in (sdata.get('items') or []):
+            if not isinstance(it, dict):
+                continue
+            sku = str(it.get('sku') or '').strip()
+            if sku not in serials_by_sku:
+                continue
+            used = [str(s).strip() for s in (it.get('serials') or []) if str(s).strip() in serials_by_sku[sku]]
+            if used:
+                conflicts.append(f"{sku} [{', '.join(used)}] en {sal_id}")
+    return conflicts
+
+
+def validate_inventory_document_deletion(resource_name: str, doc_id: str) -> None:
+    """
+    Impide eliminar un Ingreso cuyos seriales ME ya fueron despachados en una Salida activa,
+    evitando dejar seriales huérfanos o stock negativo desincronizado.
+    """
+    if resource_name != 'ingresos':
+        return
+    ing_obj = Ingreso.objects.only('id', 'data').filter(id=doc_id).first()
+    if not ing_obj or not isinstance(ing_obj.data, dict):
+        return
+    if _is_damaged_condition(ing_obj.data.get('condition')):
+        return
+
+    skus = {
+        str(it.get('sku') or '').strip()
+        for it in (ing_obj.data.get('items') or [])
+        if isinstance(it, dict) and str(it.get('sku') or '').strip()
+    }
+    if not skus:
+        return
+    catalog = _load_products_catalog_by_sku(skus)
+    serials_by_sku: Dict[str, Set[str]] = {}
+    for it in (ing_obj.data.get('items') or []):
+        if not isinstance(it, dict):
+            continue
+        sku = str(it.get('sku') or '').strip()
+        if str(catalog.get(sku.upper(), {}).get('category') or it.get('category') or '').strip() != 'ME':
+            continue
+        for s in (it.get('serials') or []):
+            sc = str(s).strip()
+            if sc:
+                serials_by_sku.setdefault(sku, set()).add(sc)
+
+    if not serials_by_sku:
+        return
+
+    conflicts = _find_salidas_using_serials(serials_by_sku)
+    if conflicts:
+        raise ConcurrencyConflictError(
+            f"No se puede eliminar el ingreso {doc_id} porque contiene serial(es) ya despachados: "
+            + "; ".join(conflicts)
+            + ". Anule primero la(s) salida(s) asociada(s)."
+        )
 
 
 def _validate_salida_payload_and_inventory(
@@ -537,7 +892,10 @@ def _validate_salida_payload_and_inventory(
         norm_item['serials'] = item_serials
         normalized_items.append(norm_item)
 
-    live_stock, live_serials = _compute_live_stock_and_serials(target_skus)
+    live_stock, live_serials = _compute_live_stock_and_serials(
+        target_skus,
+        catalog_by_sku=catalog_by_sku,
+    )
 
     for (sku, wh), req_qty in requested_qty_by_sku_wh.items():
         avail_qty = live_stock.get(sku, {}).get(wh, 0)
