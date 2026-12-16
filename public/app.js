@@ -477,6 +477,10 @@ function applyInitialStatePayload(data, triggerAppShow = true) {
     ) {
       updateFacturacionHeader();
     }
+    const docsMod = document.getElementById("module-documentos");
+    if (docsMod && !docsMod.classList.contains("hidden") && typeof renderDocumentsHistory === "function") {
+      renderDocumentsHistory();
+    }
   }
 
   scheduleLazyPhotosHydration();
@@ -5803,27 +5807,174 @@ function initDocsPveFilter() {
   activeDocsPves = State.pve.slice();
 }
 
+const _DOCS_STRUCTURED_CLIENT_RE = /^Nombre:\s*(.*?)\s*\|\s*(?:C[ée]dula|NIT(?:\s*\/\s*C\.?C\.?)?):\s*(.*?)\s*\|\s*(?:Contacto|Tel[ée]fono):\s*(.*)$/i;
+
+function normalizeDocsSearchText(val) {
+  return String(val ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function compactDocsCode(val) {
+  return normalizeDocsSearchText(val).replace(/[\s.\-()+]/g, "");
+}
+
+function matchesDocsCodeField(fieldVal, queryNorm, queryCompact) {
+  if (!queryNorm) return false;
+  const fieldNorm = normalizeDocsSearchText(fieldVal);
+  if (!fieldNorm) return false;
+  if (fieldNorm.includes(queryNorm)) return true;
+  if (!queryCompact) return false;
+  const fieldCompact = compactDocsCode(fieldNorm);
+  return Boolean(fieldCompact && fieldCompact.includes(queryCompact));
+}
+
+function matchesDocsTextField(fieldVal, queryNorm) {
+  if (!queryNorm) return false;
+  const fieldNorm = normalizeDocsSearchText(fieldVal);
+  if (!fieldNorm) return false;
+  if (fieldNorm.includes(queryNorm)) return true;
+  const fieldWords = fieldNorm.replace(/[-_/]+/g, " ").replace(/\s+/g, " ").trim();
+  const queryWords = queryNorm.replace(/[-_/]+/g, " ").replace(/\s+/g, " ").trim();
+  return Boolean(queryWords && fieldWords && fieldWords.includes(queryWords));
+}
+
+function buildProductCatalogBySkuMap(productsList) {
+  const map = new Map();
+  (productsList || []).forEach(p => {
+    if (p && p.sku) {
+      map.set(String(p.sku).trim().toUpperCase(), p);
+    }
+  });
+  return map;
+}
+
+function getDocumentAssociatedProductNames(doc, productBySku) {
+  if (!doc || typeof doc !== "object") return [];
+  const names = [];
+  const pushClean = (rawName, rawSkuToExclude = "") => {
+    const clean = String(rawName || "").trim();
+    if (!clean) return;
+    if (rawSkuToExclude && clean.toUpperCase() === String(rawSkuToExclude).trim().toUpperCase()) {
+      return;
+    }
+    names.push(clean);
+  };
+
+  // 1. Relación documento -> detalle/ítems -> producto (Ingresos, Salidas, Traslados, Facturación)
+  if (Array.isArray(doc.items) && doc.items.length > 0) {
+    const isFacturaDoc = doc.docType === "Facturación" || doc.docType === "Facturacion";
+    doc.items.forEach(item => {
+      if (!item || typeof item !== "object") return;
+      if (item.rowType === "shipping") return;
+      if (isFacturaDoc && typeof inferFacturaItemRowType === "function" && inferFacturaItemRowType(item) === "shipping") {
+        return;
+      }
+
+      const itemSku = String(item.sku || "").trim();
+      const catalogProd = itemSku ? productBySku.get(itemSku.toUpperCase()) : null;
+      if (catalogProd && catalogProd.name) {
+        pushClean(catalogProd.name);
+      } else {
+        pushClean(item.name || item.desc, itemSku);
+      }
+    });
+  }
+
+  // 2. Relación documento -> producto en cabecera (Reservas Enviadas y Rótulos ME)
+  const headerSku = String(doc.sku || "").trim();
+  if (headerSku) {
+    const catalogProd = productBySku.get(headerSku.toUpperCase());
+    if (catalogProd && catalogProd.name) {
+      pushClean(catalogProd.name);
+    } else if (doc.prodName) {
+      pushClean(doc.prodName, headerSku);
+    }
+  } else if (doc.prodName) {
+    pushClean(doc.prodName);
+  }
+
+  return names;
+}
+
+function documentMatchesProductQuery(doc, productQueryNorm, productBySku) {
+  if (!productQueryNorm) return true;
+  const productNames = getDocumentAssociatedProductNames(doc, productBySku);
+  if (productNames.length === 0) return false;
+  return productNames.some(pName => matchesDocsTextField(pName, productQueryNorm));
+}
+
+function extractDocSearchIdentityFields(doc) {
+  if (!doc || typeof doc !== "object") {
+    return { folios: [], nitCcs: [], clients: [], phones: [] };
+  }
+  const folios = [doc.id].filter(Boolean);
+  const nitCcs = [doc.nit, doc.idCard, doc.cc].filter(Boolean);
+  const clients = [];
+  const phones = [doc.telefono, doc.phone].filter(Boolean);
+
+  if (doc.client) {
+    const rawClient = String(doc.client).trim();
+    const structuredMatch = rawClient.match(_DOCS_STRUCTURED_CLIENT_RE);
+    if (structuredMatch) {
+      if (structuredMatch[1] && structuredMatch[1].trim()) clients.push(structuredMatch[1].trim());
+      if (structuredMatch[2] && structuredMatch[2].trim()) nitCcs.push(structuredMatch[2].trim());
+      if (structuredMatch[3] && structuredMatch[3].trim()) phones.push(structuredMatch[3].trim());
+    } else if (rawClient) {
+      clients.push(rawClient);
+    }
+  }
+
+  if (doc.name && String(doc.name).trim()) {
+    clients.push(String(doc.name).trim());
+  }
+
+  return { folios, nitCcs, clients, phones };
+}
+
+function documentMatchesIdentityQuery(doc, queryNorm, queryCompact) {
+  if (!queryNorm) return true;
+  const { folios, nitCcs, clients, phones } = extractDocSearchIdentityFields(doc);
+  return (
+    folios.some(v => matchesDocsCodeField(v, queryNorm, queryCompact)) ||
+    nitCcs.some(v => matchesDocsCodeField(v, queryNorm, queryCompact)) ||
+    clients.some(v => matchesDocsTextField(v, queryNorm)) ||
+    phones.some(v => matchesDocsCodeField(v, queryNorm, queryCompact))
+  );
+}
+
 function renderDocumentsHistory() {
+  if (_docsSearchDebounceTimer) {
+    clearTimeout(_docsSearchDebounceTimer);
+    _docsSearchDebounceTimer = null;
+  }
+
   const tbody = document.querySelector("#table-docs-history tbody");
+  if (!tbody) return;
   tbody.innerHTML = "";
 
-  const typeFilter = document.getElementById("filter-docs-type").value;
+  const typeFilterEl = document.getElementById("filter-docs-type");
+  const typeFilter = typeFilterEl ? typeFilterEl.value : "Todos";
+  const productBySku = buildProductCatalogBySkuMap(State.products);
 
-  // Consolidar todos los documentos en una sola lista
+  // Consolidar todos los documentos en una sola lista respetando el filtro Tipo Documento
   let allDocs = [];
 
   if (typeFilter === "Todos" || typeFilter === "Ingreso") {
-    State.ingresos.forEach(d => allDocs.push({ ...d, docType: "Ingreso" }));
+    (State.ingresos || []).forEach(d => allDocs.push({ ...d, docType: "Ingreso" }));
   }
   if (typeFilter === "Todos" || typeFilter === "Salida") {
-    State.salidas.forEach(d => allDocs.push({ ...d, docType: "Salida" }));
+    (State.salidas || []).forEach(d => allDocs.push({ ...d, docType: "Salida" }));
   }
   if (typeFilter === "Todos" || typeFilter === "Traslado") {
-    State.traslados.forEach(d => allDocs.push({ ...d, docType: "Traslado" }));
+    (State.traslados || []).forEach(d => allDocs.push({ ...d, docType: "Traslado" }));
   }
   if (typeFilter === "Todos" || typeFilter === "Reserva") {
-    State.reservas.forEach((d, idx) => {
-      if (d.archived) {
+    (State.reservas || []).forEach((d, idx) => {
+      if (d && d.archived) {
         allDocs.push({
           ...d,
           id: d.id || `RES-${String(idx + 1).padStart(4, "0")}`,
@@ -5834,10 +5985,10 @@ function renderDocumentsHistory() {
     });
   }
   if (typeFilter === "Todos" || typeFilter === "Rotulo") {
-    State.rotulos.forEach(d => allDocs.push({ ...d, docType: "Rótulo" }));
+    (State.rotulos || []).forEach(d => allDocs.push({ ...d, docType: "Rótulo" }));
   }
   if (typeFilter === "Todos" || typeFilter === "Facturación") {
-    State.facturacion.forEach(d => {
+    (State.facturacion || []).forEach(d => {
       allDocs.push({
         ...d,
         docType: "Facturación",
@@ -5846,10 +5997,38 @@ function renderDocumentsHistory() {
     });
   }
 
-  // Ordenar según configuración
+  // Aplicar filtro de PVE (AND con los demás filtros activos)
+  const allPveCheck = document.getElementById("docs-pve-all");
+  const isFilteringByPve = allPveCheck
+    ? !allPveCheck.checked
+    : (Array.isArray(State.pve) && State.pve.length > 0 && activeDocsPves.length > 0 && activeDocsPves.length !== State.pve.length);
+
+  if (isFilteringByPve) {
+    const activeNorm = new Set(activeDocsPves.map(p => p.trim().toLowerCase()));
+    allDocs = allDocs.filter(doc => Boolean(doc.pve && activeNorm.has(doc.pve.trim().toLowerCase())));
+  }
+
+  // Aplicar filtros de búsqueda activa:
+  // 1) "Nombre de Producto": relación documento -> detalle/ítems -> producto (parcial, insensible a mayúsculas/acentos)
+  // 2) "Folio, NIT / CC, Cliente o Teléfono": OR estricto entre esos 4 campos exactos, agrupado con AND frente a los demás filtros
+  const generalInputVal = document.getElementById("search-docs-input")?.value || "";
+  const productInputVal = document.getElementById("search-docs-product")?.value || "";
+  const generalSearchQ = normalizeDocsSearchText(generalInputVal);
+  const generalSearchCompact = compactDocsCode(generalInputVal);
+  const productSearchQ = normalizeDocsSearchText(productInputVal);
+
+  if (generalSearchQ || productSearchQ) {
+    allDocs = allDocs.filter(doc => {
+      const matchesProductFilter = !productSearchQ || documentMatchesProductQuery(doc, productSearchQ, productBySku);
+      const matchesIdentityFilter = !generalSearchQ || documentMatchesIdentityQuery(doc, generalSearchQ, generalSearchCompact);
+      return matchesProductFilter && matchesIdentityFilter;
+    });
+  }
+
+  // Ordenar resultados filtrados según configuración
   allDocs.sort((a, b) => {
     let valA, valB;
-    
+
     if (docsSortCol === 'fecha') {
       valA = new Date(a.date).getTime();
       valB = new Date(b.date).getTime();
@@ -5862,26 +6041,12 @@ function renderDocumentsHistory() {
       valA = (a.docType || "").toString().toLowerCase();
       valB = (b.docType || "").toString().toLowerCase();
     } else if (docsSortCol === 'producto') {
-      const getProdName = (doc) => {
-        if (doc.prodName) return doc.prodName;
-        if (doc.sku) {
-          const p = State.products.find(prod => prod.sku === doc.sku);
-          if (p) return p.name;
-          return doc.sku;
-        }
-        if (doc.items && doc.items.length > 0) {
-          const item = doc.items[0];
-          if (item.name) return item.name;
-          if (item.desc) return item.desc;
-          if (item.sku) {
-            const p = State.products.find(prod => prod.sku === item.sku);
-            return p ? p.name : item.sku;
-          }
-        }
-        return "";
+      const getFirstProdName = (doc) => {
+        const names = getDocumentAssociatedProductNames(doc, productBySku);
+        return names.length > 0 ? names[0] : "";
       };
-      valA = getProdName(a).toString().toLowerCase();
-      valB = getProdName(b).toString().toLowerCase();
+      valA = getFirstProdName(a).toLowerCase();
+      valB = getFirstProdName(b).toLowerCase();
     }
 
     if (valA < valB) return docsSortOrder === 'asc' ? -1 : 1;
@@ -5889,75 +6054,11 @@ function renderDocumentsHistory() {
     return 0;
   });
 
-  // Aplicar filtro de PVE
-  if (activeDocsPves.length !== State.pve.length) {
-    const activeNorm = activeDocsPves.map(p => p.trim().toLowerCase());
-    allDocs = allDocs.filter(doc => {
-      if (doc.pve) {
-        return activeNorm.includes(doc.pve.trim().toLowerCase());
-      }
-      return false; // Ocultar documentos que no tienen PVE (ej. Ingresos, Traslados) cuando se filtra un PVE específico
-    });
-  }
-
-  // Aplicar búsqueda por SKU, Folio, Bodega, etc.
-  const norm = str => str ? str.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase() : "";
-  const generalSearchQ = norm(document.getElementById("search-docs-input").value.trim());
-  const productSearchQ = norm(document.getElementById("search-docs-product").value.trim());
-
-  if (generalSearchQ || productSearchQ) {
-    const searchClean = generalSearchQ.replace(/[^a-z0-9]/gi, ""); // keep only alphanumeric for smart ID/phone/name matching
-    
-    allDocs = allDocs.filter(doc => {
-      let matchesGeneral = true;
-      let matchesProductFilter = true;
-
-      if (generalSearchQ) {
-        const matchId = norm(doc.id).includes(generalSearchQ);
-        const matchWh = norm(doc.warehouse || doc.originWarehouse).includes(generalSearchQ);
-        
-        const clientClean = norm(doc.client).replace(/[^a-z0-9]/gi, "");
-        const matchClient = norm(doc.client).includes(generalSearchQ) ||
-                            (clientClean && searchClean && clientClean.includes(searchClean)) ||
-                            norm(doc.name).includes(generalSearchQ) ||
-                            norm(doc.name).replace(/[^a-z0-9]/gi, "").includes(searchClean) ||
-                            (doc.idCard || "").toLowerCase().includes(generalSearchQ) ||
-                            (doc.idCard || "").replace(/[^0-9]/g, "").includes(generalSearchQ.replace(/[^0-9]/g, "")) ||
-                            (doc.cc || "").toLowerCase().includes(generalSearchQ) ||
-                            (doc.cc || "").replace(/[^0-9]/g, "").includes(generalSearchQ.replace(/[^0-9]/g, "")) ||
-                            (doc.nit || "").toLowerCase().includes(generalSearchQ) ||
-                            (doc.nit || "").replace(/[^0-9]/g, "").includes(generalSearchQ.replace(/[^0-9]/g, "")) ||
-                            (doc.phone || "").toLowerCase().includes(generalSearchQ) ||
-                            (doc.phone || "").replace(/[^0-9]/g, "").includes(generalSearchQ.replace(/[^0-9]/g, "")) ||
-                            (doc.telefono || "").toLowerCase().includes(generalSearchQ) ||
-                            (doc.telefono || "").replace(/[^0-9]/g, "").includes(generalSearchQ.replace(/[^0-9]/g, ""));
-                            
-        const matchObs = norm(doc.notes || doc.observaciones || doc.shipEan || doc.shipInvoice || doc.city || doc.address).includes(generalSearchQ);
-        const matchSerial = norm(doc.serial).includes(generalSearchQ) || 
-                            (doc.items && doc.items.some(item => item.serials && item.serials.some(s => norm(s).includes(generalSearchQ))));
-        
-        matchesGeneral = matchId || matchWh || matchClient || matchObs || matchSerial;
-      }
-
-      if (productSearchQ) {
-        const matchSku = norm(doc.sku).includes(productSearchQ) || 
-                         (doc.items && doc.items.some(item => norm(item.sku).includes(productSearchQ)));
-        
-        const matchProduct = norm(doc.prodName).includes(productSearchQ) ||
-                             (doc.sku && norm(State.products.find(p => p.sku === doc.sku)?.name).includes(productSearchQ)) ||
-                             (doc.items && doc.items.some(item => {
-                               const pName = item.name || item.desc || (item.sku ? (State.products.find(p => p.sku === item.sku)?.name || "") : "");
-                               return norm(pName).includes(productSearchQ);
-                             }));
-        matchesProductFilter = matchSku || matchProduct;
-      }
-
-      // If one search box is filled, we need it to match. If both, we need BOTH to match.
-      if (generalSearchQ && productSearchQ) return matchesGeneral && matchesProductFilter;
-      if (generalSearchQ) return matchesGeneral;
-      if (productSearchQ) return matchesProductFilter;
-      return true;
-    });
+  if (allDocs.length === 0) {
+    const emptyTr = document.createElement("tr");
+    emptyTr.innerHTML = `<td colspan="8" class="text-center text-muted" style="padding: 24px;">No se encontraron documentos que coincidan con los filtros de búsqueda.</td>`;
+    tbody.appendChild(emptyTr);
+    return;
   }
 
   allDocs.forEach(doc => {
@@ -6037,22 +6138,44 @@ function renderDocumentsHistory() {
 
     let productText = "-";
     if (doc.docType === "Reserva") {
-      productText = `<span class="badge badge-teal font-sm">${doc.sku}</span>`;
+      const resProd = doc.sku ? productBySku.get(String(doc.sku).trim().toUpperCase()) : null;
+      const resTitle = resProd && resProd.name ? ` title="${escapeHtmlAttrValue(resProd.name)}"` : "";
+      productText = `<span class="badge badge-teal font-sm"${resTitle}>${doc.sku}</span>`;
     } else if (doc.docType === "Rótulo") {
-      productText = '<span class="text-muted">-</span>';
-    } else if (doc.items && doc.items.length > 0) {
-      const uniqueSkus = [...new Set(doc.items.map(item => {
-        let name = item.sku || item.desc || "";
-        if (name.length > 15) {
-          name = name.substring(0, 15) + "...";
-        }
-        return name;
-      }))].filter(Boolean);
-      if (uniqueSkus.length <= 2) {
-        productText = uniqueSkus.map(sku => `<span class="badge badge-secondary font-sm" style="margin: 2px;">${sku}</span>`).join("");
+      if (doc.sku || doc.prodName) {
+        const rotProd = doc.sku ? productBySku.get(String(doc.sku).trim().toUpperCase()) : null;
+        const fullRotName = (rotProd && rotProd.name) || doc.prodName || doc.sku;
+        const rawRotBadge = doc.sku || fullRotName;
+        const shortRotBadge = rawRotBadge.length > 15 ? rawRotBadge.substring(0, 15) + "..." : rawRotBadge;
+        productText = `<span class="badge badge-secondary font-sm" title="${escapeHtmlAttrValue(fullRotName)}">${shortRotBadge}</span>`;
       } else {
-        productText = uniqueSkus.slice(0, 2).map(sku => `<span class="badge badge-secondary font-sm" style="margin: 2px;">${sku}</span>`).join("") + 
-                      ` <span class="badge badge-secondary font-sm" style="margin: 2px; opacity: 0.8;">+${uniqueSkus.length - 2}</span>`;
+        productText = '<span class="text-muted">-</span>';
+      }
+    } else if (doc.items && doc.items.length > 0) {
+      const isFacturaDoc = doc.docType === "Facturación" || doc.docType === "Facturacion";
+      const displayItems = isFacturaDoc
+        ? doc.items.filter(it => !(typeof inferFacturaItemRowType === "function" && inferFacturaItemRowType(it) === "shipping") && it?.rowType !== "shipping")
+        : doc.items;
+      const seenBadges = new Set();
+      const badgeEntries = [];
+      displayItems.forEach(item => {
+        if (!item) return;
+        const rawLabel = String(item.sku || item.desc || item.name || "").trim();
+        if (!rawLabel || seenBadges.has(rawLabel)) return;
+        seenBadges.add(rawLabel);
+        const catProd = item.sku ? productBySku.get(String(item.sku).trim().toUpperCase()) : null;
+        const fullTitle = (catProd && catProd.name) || item.name || item.desc || rawLabel;
+        const shortLabel = rawLabel.length > 15 ? rawLabel.substring(0, 15) + "..." : rawLabel;
+        badgeEntries.push({ shortLabel, fullTitle });
+      });
+      if (badgeEntries.length > 0) {
+        const renderBadge = b => `<span class="badge badge-secondary font-sm" style="margin: 2px;" title="${escapeHtmlAttrValue(b.fullTitle)}">${b.shortLabel}</span>`;
+        if (badgeEntries.length <= 2) {
+          productText = badgeEntries.map(renderBadge).join("");
+        } else {
+          productText = badgeEntries.slice(0, 2).map(renderBadge).join("") +
+                        ` <span class="badge badge-secondary font-sm" style="margin: 2px; opacity: 0.8;">+${badgeEntries.length - 2}</span>`;
+        }
       }
     }
 
@@ -6204,11 +6327,24 @@ let _docsSearchDebounceTimer = null;
 function scheduleRenderDocumentsHistory() {
   if (_docsSearchDebounceTimer) clearTimeout(_docsSearchDebounceTimer);
   _docsSearchDebounceTimer = setTimeout(() => {
+    _docsSearchDebounceTimer = null;
     renderDocumentsHistory();
   }, 110);
 }
-document.getElementById("search-docs-input").addEventListener("input", scheduleRenderDocumentsHistory);
-document.getElementById("search-docs-product").addEventListener("input", scheduleRenderDocumentsHistory);
+
+["search-docs-input", "search-docs-product"].forEach(inputId => {
+  const inputEl = document.getElementById(inputId);
+  if (!inputEl) return;
+  inputEl.addEventListener("input", scheduleRenderDocumentsHistory);
+  inputEl.addEventListener("change", renderDocumentsHistory);
+  inputEl.addEventListener("search", renderDocumentsHistory);
+  inputEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      renderDocumentsHistory();
+    }
+  });
+});
 document.getElementById("filter-docs-type").onchange = renderDocumentsHistory;
 
 function openEditIngresoSerialsListModal(id, type = "Ingreso") {
