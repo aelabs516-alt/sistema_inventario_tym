@@ -3260,7 +3260,7 @@ document.getElementById("exit-pve").addEventListener("change", function() {
 
   const mlValues = ["mercado libre despacho", "mercado libre flex", "mercado libre full"];
   const isML = mlValues.includes(pve);
-  const isFalabella = pve === "falabella";
+  const isFalabella = pve === "falabella" || pve === "falablle";
   const isExito = pve === "éxito" || pve === "exito" || pveNorm === "exito";
 
   if (isML || isFalabella || isExito) {
@@ -3281,15 +3281,29 @@ document.getElementById("exit-pve").addEventListener("change", function() {
 
   function setSelectOrAdd(select, val) {
     if (!select) return;
-    let found = false;
+    const norm = s => String(s || "").trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+    const targetLower = String(val || "").trim().toLowerCase();
+    const targetNorm = norm(val);
+    let matchedValue = null;
     for (let i = 0; i < select.options.length; i++) {
-      if (select.options[i].value.toLowerCase() === val.toLowerCase()) {
-        select.value = select.options[i].value;
-        found = true;
+      const optVal = select.options[i].value;
+      if (String(optVal || "").trim().toLowerCase() === targetLower) {
+        matchedValue = optVal;
         break;
       }
     }
-    if (!found) {
+    if (matchedValue === null) {
+      for (let i = 0; i < select.options.length; i++) {
+        const optVal = select.options[i].value;
+        if (norm(optVal) === targetNorm) {
+          matchedValue = optVal;
+          break;
+        }
+      }
+    }
+    if (matchedValue !== null) {
+      select.value = matchedValue;
+    } else {
       const opt = document.createElement("option");
       opt.value = val;
       opt.textContent = val;
@@ -3311,9 +3325,14 @@ document.getElementById("exit-pve").addEventListener("change", function() {
     setSelectOrAdd(carrierSelect, "Mercado Libre Full");
     setSelectOrAdd(sellerSelect, "Mercado libre Full");
     setSelectOrAdd(channelSelect, "Mercado Libre");
-  } else if (pve === "falabella" || pve === "falablle") {
+  } else if (isFalabella) {
+    setSelectOrAdd(carrierSelect, "IBIS");
     setSelectOrAdd(sellerSelect, "Falabella");
     setSelectOrAdd(channelSelect, "Falabella");
+  } else if (isExito) {
+    setSelectOrAdd(carrierSelect, "Coordinadora");
+    setSelectOrAdd(sellerSelect, "Éxito");
+    setSelectOrAdd(channelSelect, "Éxito");
   }
 });
 
@@ -3553,7 +3572,7 @@ document.getElementById("form-stock-exit").addEventListener("submit", async (e) 
       const pveNorm = pveLower.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
       const mlValues = ["mercado libre despacho", "mercado libre flex", "mercado libre full"];
       const isML = mlValues.includes(pveLower);
-      const isFalabella = pveLower === "falabella";
+      const isFalabella = pveLower === "falabella" || pveLower === "falablle";
       const isExito = pveLower === "éxito" || pveLower === "exito" || pveNorm === "exito";
 
       if (isML || isFalabella || isExito) {
