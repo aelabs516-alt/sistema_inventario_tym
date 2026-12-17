@@ -17,13 +17,14 @@ import time
 import unicodedata
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from django.db import IntegrityError, OperationalError, transaction
-from django.db.models import Max
+from django.db import IntegrityError, OperationalError, connection, transaction
+from django.db.models import Max, Q
 from django.utils import timezone
 
 from .models import (
     FACTURA_TYPE_SPECS,
     SALIDA_SERIES_SPECS,
+    AppUser,
     DocumentSequence,
     Factura,
     IdempotencyRecord,
@@ -305,13 +306,25 @@ def _validate_and_normalize_factura_payload(
             )
 
         computed_total += qty * (unit_price - discount)
-        normalized_items.append({
+        norm_entry: Dict[str, Any] = {
             'rowType': row_type,
             'qty': qty,
             'desc': desc,
             'unitPrice': int(round(unit_price)) if unit_price == int(unit_price) else unit_price,
             'discount': int(round(discount)) if discount == int(discount) else discount,
-        })
+        }
+        if row_type != 'shipping':
+            raw_item_sku = str(item.get('sku') or '').strip()
+            if raw_item_sku:
+                norm_entry['sku'] = raw_item_sku
+            raw_item_serials = item.get('serials')
+            if isinstance(raw_item_serials, list):
+                clean_item_serials = list(dict.fromkeys(
+                    str(s).strip() for s in raw_item_serials if str(s or '').strip()
+                ))
+                if clean_item_serials:
+                    norm_entry['serials'] = clean_item_serials
+        normalized_items.append(norm_entry)
 
     # Regla de negocio: Factura De Venta de productos ME / Accesorios ME exige venta asociada
     if canonical_type == 'Factura De Venta' and not allow_me_with_salida and not raw_doc.get('salidaId'):
@@ -1226,3 +1239,866 @@ def create_salida_and_optional_factura_atomic(
             ) from exc
 
     raise ConcurrencyConflictError("Conflicto de concurrencia al registrar la salida.") from last_err
+
+
+def sync_linked_factura_serials_from_salida(salida_id: str, salida_data: Dict[str, Any]) -> None:
+    """
+    Si una Salida vinculada a una Factura De Venta actualiza sus seriales ME
+    por edición administrativa, sincroniza los seriales almacenados en los ítems
+    de la Factura vinculada para mantener paridad documental.
+    """
+    clean_sal_id = str(salida_id or '').strip()
+    if not clean_sal_id or not isinstance(salida_data, dict):
+        return
+
+    fac_ref = str(salida_data.get('facturaId') or '').strip()
+    q_filter = Q(salida_ref_id=clean_sal_id)
+    if fac_ref:
+        q_filter = q_filter | Q(id=fac_ref)
+
+    linked_fac = Factura.objects.filter(q_filter).first()
+    if linked_fac is None or not isinstance(linked_fac.data, dict):
+        return
+
+    serials_by_sku: Dict[str, List[str]] = {}
+    for s_it in (salida_data.get('items') or []):
+        if not isinstance(s_it, dict):
+            continue
+        sku_u = str(s_it.get('sku') or '').strip().upper()
+        if not sku_u:
+            continue
+        clean_s = [str(s).strip() for s in (s_it.get('serials') or []) if str(s or '').strip()]
+        serials_by_sku.setdefault(sku_u, []).extend(s for s in clean_s if s not in serials_by_sku.get(sku_u, []))
+
+    fdata = dict(linked_fac.data)
+    changed = False
+    f_items = fdata.get('items')
+    if isinstance(f_items, list):
+        new_f_items = []
+        for f_it in f_items:
+            if not isinstance(f_it, dict):
+                new_f_items.append(f_it)
+                continue
+            f_it_copy = dict(f_it)
+            f_sku_u = str(f_it_copy.get('sku') or '').strip().upper()
+            if f_sku_u and f_sku_u in serials_by_sku:
+                updated_ser = serials_by_sku[f_sku_u]
+                if f_it_copy.get('serials') != updated_ser:
+                    if updated_ser:
+                        f_it_copy['serials'] = updated_ser
+                    elif 'serials' in f_it_copy:
+                        del f_it_copy['serials']
+                    changed = True
+            new_f_items.append(f_it_copy)
+        if changed:
+            fdata['items'] = new_f_items
+
+    if changed:
+        linked_fac.data = fdata
+        linked_fac.save()
+
+
+_DOCS_STRUCTURED_CLIENT_RE = re.compile(
+    r'^Nombre:\s*(.*?)\s*\|\s*(?:C[ée]dula|NIT(?:\s*/\s*C\.?C\.?)?):\s*(.*?)\s*\|\s*(?:Contacto|Tel[ée]fono):\s*(.*)$',
+    re.IGNORECASE,
+)
+_DOCS_OBS_SERIALS_RE = re.compile(
+    r'SERIAL(?:ES)?(?:\s*/\s*EAN)?\s*:\s*([^\r\n]+)',
+    re.IGNORECASE,
+)
+
+_CANONICAL_SEARCH_DOC_TYPES = {
+    'todos': 'Todos',
+    'ingreso': 'Ingreso',
+    'ingresos': 'Ingreso',
+    'salida': 'Salida',
+    'salidas': 'Salida',
+    'traslado': 'Traslado',
+    'traslados': 'Traslado',
+    'reserva': 'Reserva',
+    'reservas': 'Reserva',
+    'rotulo': 'Rótulo',
+    'rótulo': 'Rótulo',
+    'rotulos': 'Rótulo',
+    'rótulos': 'Rótulo',
+    'facturacion': 'Facturación',
+    'facturación': 'Facturación',
+}
+
+
+def _normalize_docs_search_text(val: Any) -> str:
+    raw = str(val or '')
+    decomposed = unicodedata.normalize('NFD', raw)
+    no_accents = ''.join(ch for ch in decomposed if unicodedata.category(ch) != 'Mn')
+    return re.sub(r'\s+', ' ', no_accents).strip().lower()
+
+
+def _compact_docs_code(val: Any) -> str:
+    return re.sub(r'[\s.\-()+]', '', _normalize_docs_search_text(val))
+
+
+def _escape_ilike_literal(val: str) -> str:
+    return (
+        val.replace('\\', '\\\\')
+        .replace('%', r'\%')
+        .replace('_', r'\_')
+    )
+
+
+def _normalize_doc_type_filter(raw_type: Optional[str]) -> str:
+    clean = str(raw_type or '').strip().lower()
+    if not clean:
+        return 'Todos'
+    return _CANONICAL_SEARCH_DOC_TYPES.get(clean, 'Todos')
+
+
+def _build_pg_documents_search_sql(
+    *,
+    doc_type: str = 'Todos',
+    product_or_serial_q: str = '',
+    identity_q: str = '',
+    pves: Optional[List[str]] = None,
+    date_from: str = '',
+    date_to: str = '',
+) -> Tuple[str, List[Any]]:
+    """
+    Construye la consulta SQL parametrizada para PostgreSQL sobre el historial
+    unificado de Documentos Creados:
+    - Deduplica encabezados con DISTINCT ON (doc_kind, doc_id).
+    - Evalúa coincidencias de ítems y seriales mediante subconsultas EXISTS (...)
+      para evitar filas duplicadas cuando un documento contiene múltiples ítems o seriales.
+    - Agrupa estrictamente entre paréntesis AND ( (nombre ILIKE ...) OR (serial ILIKE ...) )
+      para no alterar ni anular los demás filtros AND (tipo, fechas, PVE, folio/cliente).
+    """
+    canonical_type = _normalize_doc_type_filter(doc_type)
+    prod_norm = _normalize_docs_search_text(product_or_serial_q)
+    prod_raw_trim = str(product_or_serial_q or '').strip()
+    ident_norm = _normalize_docs_search_text(identity_q)
+    ident_compact = _compact_docs_code(identity_q)
+
+    sql = """
+        WITH raw_docs AS (
+            SELECT
+                'Ingreso'::text AS doc_kind,
+                COALESCE(NULLIF(btrim(data->>'id'), ''), btrim(id)) AS doc_id,
+                COALESCE(btrim(data->>'date'), '') AS doc_date,
+                COALESCE(btrim(data->>'pve'), '') AS pve,
+                ''::text AS salida_ref,
+                data AS payload
+            FROM ingresos
+            UNION ALL
+            SELECT
+                'Salida'::text AS doc_kind,
+                COALESCE(NULLIF(btrim(data->>'id'), ''), btrim(id)) AS doc_id,
+                COALESCE(btrim(data->>'date'), '') AS doc_date,
+                COALESCE(btrim(data->>'pve'), '') AS pve,
+                ''::text AS salida_ref,
+                CASE
+                    WHEN jsonb_typeof(data) = 'object' AND length(data->>'carrierGuide') > 200
+                        THEN jsonb_set(data, '{carrierGuide}', '"__LAZY_IMAGE__"'::jsonb)
+                    ELSE data
+                END AS payload
+            FROM salidas
+            UNION ALL
+            SELECT
+                'Traslado'::text AS doc_kind,
+                COALESCE(NULLIF(btrim(data->>'id'), ''), btrim(id)) AS doc_id,
+                COALESCE(btrim(data->>'date'), '') AS doc_date,
+                COALESCE(btrim(data->>'pve'), '') AS pve,
+                ''::text AS salida_ref,
+                data AS payload
+            FROM traslados
+            UNION ALL
+            SELECT
+                'Reserva'::text AS doc_kind,
+                COALESCE(NULLIF(btrim(data->>'id'), ''), btrim(id)) AS doc_id,
+                COALESCE(NULLIF(btrim(data->>'shipDate'), ''), btrim(data->>'date'), '') AS doc_date,
+                COALESCE(btrim(data->>'pve'), '') AS pve,
+                COALESCE(btrim(data->>'salidaId'), '') AS salida_ref,
+                CASE
+                    WHEN jsonb_typeof(data) = 'object' AND length(data->>'receipt') > 200
+                        THEN jsonb_set(data, '{receipt}', '"__LAZY_IMAGE__"'::jsonb)
+                    ELSE data
+                END AS payload
+            FROM reservas
+            WHERE jsonb_typeof(data) = 'object'
+              AND COALESCE(lower(btrim(data->>'archived')), 'false') = 'true'
+            UNION ALL
+            SELECT
+                'Rótulo'::text AS doc_kind,
+                COALESCE(btrim(rot->>'id'), '') AS doc_id,
+                COALESCE(btrim(rot->>'date'), '') AS doc_date,
+                COALESCE(btrim(rot->>'pve'), '') AS pve,
+                ''::text AS salida_ref,
+                rot AS payload
+            FROM app_users u
+            CROSS JOIN LATERAL jsonb_array_elements(
+                CASE
+                    WHEN jsonb_typeof(u.data) = 'object' AND jsonb_typeof(u.data->'rotulos') = 'array'
+                        THEN u.data->'rotulos'
+                    ELSE '[]'::jsonb
+                END
+            ) AS rot
+            WHERE u.id = 'SYSTEM_METADATA'
+            UNION ALL
+            SELECT
+                'Facturación'::text AS doc_kind,
+                COALESCE(NULLIF(btrim(data->>'id'), ''), btrim(id)) AS doc_id,
+                COALESCE(btrim(data->>'date'), '') AS doc_date,
+                COALESCE(btrim(data->>'pve'), '') AS pve,
+                COALESCE(NULLIF(btrim(salida_ref_id), ''), btrim(data->>'salidaId'), '') AS salida_ref,
+                data AS payload
+            FROM facturas
+        ),
+        dedup_docs AS (
+            SELECT DISTINCT ON (doc_kind, upper(doc_id))
+                doc_kind, doc_id, doc_date, pve, salida_ref, payload
+            FROM raw_docs
+            WHERE doc_id <> ''
+            ORDER BY doc_kind, upper(doc_id)
+        )
+        SELECT d.doc_kind, d.doc_id, d.doc_date, d.payload
+        FROM dedup_docs d
+        WHERE 1=1
+    """
+    params: List[Any] = []
+
+    if canonical_type != 'Todos':
+        sql += "\n          AND d.doc_kind = %s"
+        params.append(canonical_type)
+
+    clean_from = str(date_from or '').strip()
+    if clean_from:
+        sql += "\n          AND d.doc_date >= %s"
+        params.append(clean_from)
+
+    clean_to = str(date_to or '').strip()
+    if clean_to:
+        sql += "\n          AND d.doc_date <= %s"
+        params.append(clean_to)
+
+    if pves is not None:
+        norm_pves = [str(pv).strip().lower() for pv in pves if str(pv or '').strip()]
+        if not norm_pves:
+            sql += "\n          AND FALSE"
+        else:
+            sql += "\n          AND lower(btrim(d.pve)) = ANY(%s)"
+            params.append(norm_pves)
+
+    if ident_norm:
+        ident_like = f"%{_escape_ilike_literal(ident_norm)}%"
+        ident_compact_like = f"%{_escape_ilike_literal(ident_compact)}%" if ident_compact else ident_like
+        sql += """
+          AND (
+              translate(lower(d.doc_id), 'áéíóúäëïöüàèìòùñ', 'aeiouaeiouaeioun') ILIKE %s ESCAPE '\\'
+              OR regexp_replace(translate(lower(d.doc_id), 'áéíóúäëïöüàèìòùñ', 'aeiouaeiouaeioun'), '[\\s.\\-()+]', '', 'g') ILIKE %s ESCAPE '\\'
+              OR translate(lower(COALESCE(d.payload->>'nit', '')), 'áéíóúäëïöüàèìòùñ', 'aeiouaeiouaeioun') ILIKE %s ESCAPE '\\'
+              OR regexp_replace(lower(COALESCE(d.payload->>'nit', '')), '[\\s.\\-()+]', '', 'g') ILIKE %s ESCAPE '\\'
+              OR regexp_replace(lower(COALESCE(d.payload->>'idCard', '')), '[\\s.\\-()+]', '', 'g') ILIKE %s ESCAPE '\\'
+              OR regexp_replace(lower(COALESCE(d.payload->>'cc', '')), '[\\s.\\-()+]', '', 'g') ILIKE %s ESCAPE '\\'
+              OR regexp_replace(lower(COALESCE(d.payload->>'telefono', '')), '[\\s.\\-()+]', '', 'g') ILIKE %s ESCAPE '\\'
+              OR regexp_replace(lower(COALESCE(d.payload->>'phone', '')), '[\\s.\\-()+]', '', 'g') ILIKE %s ESCAPE '\\'
+              OR translate(lower(COALESCE(d.payload->>'client', '')), 'áéíóúäëïöüàèìòùñ', 'aeiouaeiouaeioun') ILIKE %s ESCAPE '\\'
+              OR (COALESCE(d.payload->>'client', '') ~* '^Nombre:.*\\|' AND regexp_replace(lower(COALESCE(d.payload->>'client', '')), '[\\s.\\-()+]', '', 'g') ILIKE %s ESCAPE '\\')
+              OR translate(lower(COALESCE(d.payload->>'name', '')), 'áéíóúäëïöüàèìòùñ', 'aeiouaeiouaeioun') ILIKE %s ESCAPE '\\'
+          )"""
+        params.extend([
+            ident_like,
+            ident_compact_like,
+            ident_like,
+            ident_compact_like,
+            ident_compact_like,
+            ident_compact_like,
+            ident_compact_like,
+            ident_compact_like,
+            ident_like,
+            ident_compact_like,
+            ident_like,
+        ])
+
+    if prod_norm:
+        prod_name_like = f"%{_escape_ilike_literal(prod_norm)}%"
+        prod_words = re.sub(r'\s+', ' ', re.sub(r'[-_/]+', ' ', prod_norm)).strip()
+        prod_words_like = f"%{_escape_ilike_literal(prod_words)}%" if prod_words else prod_name_like
+        serial_like = f"%{_escape_ilike_literal(prod_raw_trim)}%"
+        serial_norm_like = f"%{_escape_ilike_literal(prod_norm)}%"
+
+        sql += """
+          AND (
+              EXISTS (
+                  SELECT 1
+                  FROM jsonb_array_elements(
+                      CASE WHEN jsonb_typeof(d.payload->'items') = 'array' THEN d.payload->'items' ELSE '[]'::jsonb END
+                  ) AS it
+                  LEFT JOIN products p
+                      ON upper(btrim(COALESCE(NULLIF(p.data->>'sku', ''), p.id))) = upper(btrim(COALESCE(it->>'sku', '')))
+                  WHERE COALESCE(it->>'rowType', '') <> 'shipping'
+                    AND NOT (d.doc_kind = 'Facturación' AND lower(btrim(COALESCE(it->>'desc', ''))) IN ('envio', 'envío'))
+                    AND (
+                        translate(
+                            lower(
+                                COALESCE(
+                                    NULLIF(btrim(p.data->>'name'), ''),
+                                    CASE
+                                        WHEN upper(btrim(COALESCE(it->>'name', it->>'desc', ''))) <> upper(btrim(COALESCE(it->>'sku', '')))
+                                            THEN NULLIF(btrim(COALESCE(it->>'name', it->>'desc', '')), '')
+                                        ELSE NULL
+                                    END,
+                                    ''
+                                )
+                            ),
+                            'áéíóúäëïöüàèìòùñ',
+                            'aeiouaeiouaeioun'
+                        ) ILIKE %s ESCAPE '\\'
+                        OR regexp_replace(
+                            translate(
+                                lower(
+                                    COALESCE(
+                                        NULLIF(btrim(p.data->>'name'), ''),
+                                        CASE
+                                            WHEN upper(btrim(COALESCE(it->>'name', it->>'desc', ''))) <> upper(btrim(COALESCE(it->>'sku', '')))
+                                                THEN NULLIF(btrim(COALESCE(it->>'name', it->>'desc', '')), '')
+                                            ELSE NULL
+                                        END,
+                                        ''
+                                    )
+                                ),
+                                'áéíóúäëïöüàèìòùñ',
+                                'aeiouaeiouaeioun'
+                            ),
+                            '[-_/]+', ' ', 'g'
+                        ) ILIKE %s ESCAPE '\\'
+                    )
+              )
+              OR EXISTS (
+                  SELECT 1
+                  FROM (SELECT NULLIF(btrim(COALESCE(d.payload->>'sku', '')), '') AS h_sku) hs
+                  LEFT JOIN products hp
+                      ON hs.h_sku IS NOT NULL
+                     AND upper(btrim(COALESCE(NULLIF(hp.data->>'sku', ''), hp.id))) = upper(hs.h_sku)
+                  WHERE (hs.h_sku IS NOT NULL OR NULLIF(btrim(COALESCE(d.payload->>'prodName', '')), '') IS NOT NULL)
+                    AND (
+                        translate(
+                            lower(
+                                COALESCE(
+                                    NULLIF(btrim(hp.data->>'name'), ''),
+                                    CASE
+                                        WHEN hs.h_sku IS NULL OR upper(btrim(COALESCE(d.payload->>'prodName', ''))) <> upper(hs.h_sku)
+                                            THEN NULLIF(btrim(COALESCE(d.payload->>'prodName', '')), '')
+                                        ELSE NULL
+                                    END,
+                                    ''
+                                )
+                            ),
+                            'áéíóúäëïöüàèìòùñ',
+                            'aeiouaeiouaeioun'
+                        ) ILIKE %s ESCAPE '\\'
+                        OR regexp_replace(
+                            translate(
+                                lower(
+                                    COALESCE(
+                                        NULLIF(btrim(hp.data->>'name'), ''),
+                                        CASE
+                                            WHEN hs.h_sku IS NULL OR upper(btrim(COALESCE(d.payload->>'prodName', ''))) <> upper(hs.h_sku)
+                                                THEN NULLIF(btrim(COALESCE(d.payload->>'prodName', '')), '')
+                                            ELSE NULL
+                                        END,
+                                        ''
+                                    )
+                                ),
+                                'áéíóúäëïöüàèìòùñ',
+                                'aeiouaeiouaeioun'
+                            ),
+                            '[-_/]+', ' ', 'g'
+                        ) ILIKE %s ESCAPE '\\'
+                    )
+              )
+              OR (
+                  (
+                      d.doc_kind <> 'Facturación'
+                      OR NOT EXISTS (
+                          SELECT 1
+                          FROM salidas ls_chk
+                          WHERE (d.salida_ref <> '' AND upper(btrim(ls_chk.id)) = upper(btrim(d.salida_ref)))
+                             OR upper(btrim(COALESCE(ls_chk.data->>'facturaId', ''))) = upper(btrim(d.doc_id))
+                      )
+                  )
+                  AND EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements(
+                          CASE WHEN jsonb_typeof(d.payload->'items') = 'array' THEN d.payload->'items' ELSE '[]'::jsonb END
+                      ) AS it_s
+                      WHERE COALESCE(it_s->>'rowType', '') <> 'shipping'
+                        AND (
+                            EXISTS (
+                                SELECT 1
+                                FROM jsonb_array_elements_text(
+                                    CASE WHEN jsonb_typeof(it_s->'serials') = 'array' THEN it_s->'serials' ELSE '[]'::jsonb END
+                                ) AS ser_val
+                                WHERE btrim(ser_val) ILIKE %s ESCAPE '\\'
+                                   OR translate(lower(btrim(ser_val)), 'áéíóúäëïöüàèìòùñ', 'aeiouaeiouaeioun') ILIKE %s ESCAPE '\\'
+                            )
+                            OR btrim(COALESCE(it_s->>'serial', '')) ILIKE %s ESCAPE '\\'
+                        )
+                  )
+              )
+              OR btrim(COALESCE(d.payload->>'serial', '')) ILIKE %s ESCAPE '\\'
+              OR (
+                  d.doc_kind IN ('Facturación', 'Reserva')
+                  AND EXISTS (
+                      SELECT 1
+                      FROM salidas ls
+                      CROSS JOIN LATERAL jsonb_array_elements(
+                          CASE WHEN jsonb_typeof(ls.data->'items') = 'array' THEN ls.data->'items' ELSE '[]'::jsonb END
+                      ) AS ls_it
+                      CROSS JOIN LATERAL jsonb_array_elements_text(
+                          CASE WHEN jsonb_typeof(ls_it->'serials') = 'array' THEN ls_it->'serials' ELSE '[]'::jsonb END
+                      ) AS ls_ser
+                      WHERE (
+                          (d.salida_ref <> '' AND upper(btrim(ls.id)) = upper(btrim(d.salida_ref)))
+                          OR (d.doc_kind = 'Facturación' AND upper(btrim(COALESCE(ls.data->>'facturaId', ''))) = upper(btrim(d.doc_id)))
+                      )
+                        AND (
+                            btrim(ls_ser) ILIKE %s ESCAPE '\\'
+                            OR translate(lower(btrim(ls_ser)), 'áéíóúäëïöüàèìòùñ', 'aeiouaeiouaeioun') ILIKE %s ESCAPE '\\'
+                        )
+                  )
+              )
+              OR (
+                  d.doc_kind = 'Reserva'
+                  AND NULLIF(btrim(COALESCE(d.payload->>'shipEan', '')), '') IS NOT NULL
+                  AND btrim(d.payload->>'shipEan') ILIKE %s ESCAPE '\\'
+                  AND (
+                      EXISTS (
+                          SELECT 1
+                          FROM products rp
+                          WHERE upper(btrim(COALESCE(NULLIF(rp.data->>'sku', ''), rp.id))) = upper(btrim(COALESCE(d.payload->>'sku', '')))
+                            AND btrim(COALESCE(rp.data->>'category', '')) = 'ME'
+                      )
+                      OR NOT EXISTS (
+                          SELECT 1
+                          FROM products rp_any
+                          WHERE upper(btrim(COALESCE(NULLIF(rp_any.data->>'sku', ''), rp_any.id))) = upper(btrim(COALESCE(d.payload->>'sku', '')))
+                      )
+                  )
+              )
+              OR (
+                  d.doc_kind = 'Facturación'
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM salidas ls_obs
+                      WHERE (d.salida_ref <> '' AND upper(btrim(ls_obs.id)) = upper(btrim(d.salida_ref)))
+                         OR upper(btrim(COALESCE(ls_obs.data->>'facturaId', ''))) = upper(btrim(d.doc_id))
+                  )
+                  AND COALESCE(
+                      substring(
+                          COALESCE(d.payload->>'observaciones', d.payload->>'notes', '')
+                          FROM '(?i)SERIAL(?:ES)?(?:\\s*/\\s*EAN)?\\s*:\\s*([^\\r\\n]+)'
+                      ),
+                      ''
+                  ) ILIKE %s ESCAPE '\\'
+              )
+          )"""
+        params.extend([
+            prod_name_like,
+            prod_words_like,
+            prod_name_like,
+            prod_words_like,
+            serial_like,
+            serial_norm_like,
+            serial_like,
+            serial_like,
+            serial_like,
+            serial_norm_like,
+            serial_like,
+            serial_like,
+        ])
+
+    sql += "\n        ORDER BY d.doc_date DESC, d.doc_id DESC"
+    return sql, params
+
+
+def _extract_items_serials_py(items: Any) -> List[str]:
+    if not isinstance(items, list):
+        return []
+    out: List[str] = []
+    seen: Set[str] = set()
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        if str(it.get('rowType') or '').strip() == 'shipping':
+            continue
+        raw_serials = it.get('serials')
+        candidates: List[str] = []
+        if isinstance(raw_serials, list):
+            candidates.extend(str(s).strip() for s in raw_serials if str(s or '').strip())
+        elif isinstance(raw_serials, str) and raw_serials.strip():
+            candidates.extend(s.strip() for s in re.split(r'[\n,;]+', raw_serials) if s.strip())
+        if it.get('serial') is not None and str(it.get('serial')).strip():
+            candidates.append(str(it.get('serial')).strip())
+        for c in candidates:
+            low = c.lower()
+            if low not in seen:
+                seen.add(low)
+                out.append(c)
+    return out
+
+
+def _matches_docs_text_py(field_val: Any, query_norm: str) -> bool:
+    if not query_norm:
+        return False
+    field_norm = _normalize_docs_search_text(field_val)
+    if not field_norm:
+        return False
+    if query_norm in field_norm:
+        return True
+    field_words = re.sub(r'\s+', ' ', re.sub(r'[-_/]+', ' ', field_norm)).strip()
+    query_words = re.sub(r'\s+', ' ', re.sub(r'[-_/]+', ' ', query_norm)).strip()
+    return bool(query_words and field_words and query_words in field_words)
+
+
+def _matches_docs_code_py(field_val: Any, query_norm: str, query_compact: str) -> bool:
+    if not query_norm:
+        return False
+    field_norm = _normalize_docs_search_text(field_val)
+    if not field_norm:
+        return False
+    if query_norm in field_norm:
+        return True
+    if not query_compact:
+        return False
+    field_compact = _compact_docs_code(field_norm)
+    return bool(field_compact and query_compact in field_compact)
+
+
+def _search_created_documents_python(
+    *,
+    doc_type: str = 'Todos',
+    product_or_serial_q: str = '',
+    identity_q: str = '',
+    pves: Optional[List[str]] = None,
+    date_from: str = '',
+    date_to: str = '',
+) -> List[Dict[str, Any]]:
+    canonical_type = _normalize_doc_type_filter(doc_type)
+    prod_norm = _normalize_docs_search_text(product_or_serial_q)
+    ident_norm = _normalize_docs_search_text(identity_q)
+    ident_compact = _compact_docs_code(identity_q)
+    clean_from = str(date_from or '').strip()
+    clean_to = str(date_to or '').strip()
+    active_pves_norm: Optional[Set[str]] = None
+    if pves is not None:
+        active_pves_norm = {str(pv).strip().lower() for pv in pves if str(pv or '').strip()}
+
+    catalog_by_sku = _load_products_catalog_by_sku(None)
+    non_me_barcodes: Set[str] = {
+        _normalize_docs_search_text(pdata.get('barcode'))
+        for pdata in catalog_by_sku.values()
+        if str(pdata.get('category') or '').strip().upper() != 'ME'
+        and _normalize_docs_search_text(pdata.get('barcode'))
+    }
+
+    salida_by_id: Dict[str, Dict[str, Any]] = {}
+    salidas_by_factura_id: Dict[str, List[Dict[str, Any]]] = {}
+    all_salidas_rows: List[Tuple[str, Dict[str, Any]]] = []
+    for sal_pk, sal_data in Salida.objects.only('id', 'data').values_list('id', 'data'):
+        if not isinstance(sal_data, dict):
+            continue
+        sid = str(sal_data.get('id') or sal_pk or '').strip()
+        all_salidas_rows.append((sid, sal_data))
+        if sid:
+            salida_by_id[sid.upper()] = sal_data
+        fid = str(sal_data.get('facturaId') or '').strip()
+        if fid:
+            salidas_by_factura_id.setdefault(fid.upper(), []).append(sal_data)
+
+    candidates: List[Dict[str, Any]] = []
+    seen_doc_keys: Set[str] = set()
+
+    def push_unique(doc_kind: str, raw_doc: Dict[str, Any], doc_id_override: str = '', extra: Optional[Dict[str, Any]] = None):
+        if not isinstance(raw_doc, dict):
+            return
+        did = str(doc_id_override or raw_doc.get('id') or '').strip()
+        if did:
+            ukey = f"{doc_kind}::{did.upper()}"
+            if ukey in seen_doc_keys:
+                return
+            seen_doc_keys.add(ukey)
+        entry = dict(raw_doc)
+        if did:
+            entry['id'] = did
+        entry['docType'] = doc_kind
+        if extra:
+            entry.update(extra)
+        candidates.append(entry)
+
+    if canonical_type in ('Todos', 'Ingreso'):
+        for pk, d in Ingreso.objects.only('id', 'data').values_list('id', 'data'):
+            if isinstance(d, dict):
+                push_unique('Ingreso', d, str(d.get('id') or pk or ''))
+
+    if canonical_type in ('Todos', 'Salida'):
+        for sid, d in all_salidas_rows:
+            d_copy = dict(d)
+            if d_copy.get('carrierGuide') and len(str(d_copy['carrierGuide'])) > 200:
+                d_copy['carrierGuide'] = '__LAZY_IMAGE__'
+            push_unique('Salida', d_copy, sid)
+
+    if canonical_type in ('Todos', 'Traslado'):
+        for pk, d in Traslado.objects.only('id', 'data').values_list('id', 'data'):
+            if isinstance(d, dict):
+                push_unique('Traslado', d, str(d.get('id') or pk or ''))
+
+    if canonical_type in ('Todos', 'Reserva'):
+        for idx, (pk, d) in enumerate(Reserva.objects.only('id', 'data').values_list('id', 'data')):
+            if isinstance(d, dict) and d.get('archived') is True:
+                d_copy = dict(d)
+                if d_copy.get('receipt') and len(str(d_copy['receipt'])) > 200:
+                    d_copy['receipt'] = '__LAZY_IMAGE__'
+                fallback_id = str(d_copy.get('id') or pk or f"RES-{str(idx + 1).zfill(4)}")
+                eff_date = str(d_copy.get('shipDate') or d_copy.get('date') or '')
+                push_unique('Reserva', d_copy, fallback_id, {'date': eff_date})
+
+    if canonical_type in ('Todos', 'Rótulo'):
+        meta_obj = AppUser.objects.only('data').filter(id='SYSTEM_METADATA').first()
+        if meta_obj and isinstance(meta_obj.data, dict):
+            for rot in (meta_obj.data.get('rotulos') or []):
+                if isinstance(rot, dict):
+                    push_unique('Rótulo', rot, str(rot.get('id') or ''))
+
+    if canonical_type in ('Todos', 'Facturación'):
+        for pk, d, sal_ref in Factura.objects.only('id', 'data', 'salida_ref_id').values_list('id', 'data', 'salida_ref_id'):
+            if isinstance(d, dict):
+                extra_fac: Dict[str, Any] = {'subType': d.get('docType')}
+                if sal_ref and not d.get('salidaId'):
+                    extra_fac['salidaId'] = sal_ref
+                push_unique('Facturación', d, str(d.get('id') or pk or ''), extra_fac)
+
+    def get_doc_product_names(doc: Dict[str, Any]) -> List[str]:
+        names: List[str] = []
+
+        def add_clean(raw_name: Any, sku_exclude: str = ''):
+            clean = str(raw_name or '').strip()
+            if not clean:
+                return
+            if sku_exclude and clean.upper() == sku_exclude.strip().upper():
+                return
+            names.append(clean)
+
+        items = doc.get('items')
+        is_fac = doc.get('docType') == 'Facturación'
+        if isinstance(items, list):
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                if str(it.get('rowType') or '').strip() == 'shipping':
+                    continue
+                if is_fac and _normalize_docs_search_text(it.get('desc')) == 'envio':
+                    continue
+                it_sku = str(it.get('sku') or '').strip()
+                cat_p = catalog_by_sku.get(it_sku.upper()) if it_sku else None
+                if cat_p and cat_p.get('name'):
+                    add_clean(cat_p.get('name'))
+                else:
+                    add_clean(it.get('name') or it.get('desc'), it_sku)
+
+        h_sku = str(doc.get('sku') or '').strip()
+        if h_sku:
+            cat_p = catalog_by_sku.get(h_sku.upper())
+            if cat_p and cat_p.get('name'):
+                add_clean(cat_p.get('name'))
+            elif doc.get('prodName'):
+                add_clean(doc.get('prodName'), h_sku)
+        elif doc.get('prodName'):
+            add_clean(doc.get('prodName'))
+
+        return names
+
+    def get_doc_serials(doc: Dict[str, Any]) -> List[str]:
+        seen_s: Set[str] = set()
+        out_s: List[str] = []
+
+        def add_s(val: Any):
+            clean = str(val or '').strip()
+            if not clean:
+                return
+            low = clean.lower()
+            if low not in seen_s:
+                seen_s.add(low)
+                out_s.append(clean)
+
+        kind = doc.get('docType')
+        if kind == 'Facturación':
+            linked_list: List[Dict[str, Any]] = []
+            ref_sid = str(doc.get('salidaId') or '').strip().upper()
+            if ref_sid and ref_sid in salida_by_id:
+                linked_list.append(salida_by_id[ref_sid])
+            did_u = str(doc.get('id') or '').strip().upper()
+            if did_u and did_u in salidas_by_factura_id:
+                for s_doc in salidas_by_factura_id[did_u]:
+                    if s_doc not in linked_list:
+                        linked_list.append(s_doc)
+
+            for s_doc in linked_list:
+                for ser in _extract_items_serials_py(s_doc.get('items')):
+                    add_s(ser)
+
+            if not linked_list:
+                direct_ser = _extract_items_serials_py(doc.get('items'))
+                for ser in direct_ser:
+                    add_s(ser)
+                if not direct_ser:
+                    obs = str(doc.get('observaciones') or doc.get('notes') or '')
+                    for m in _DOCS_OBS_SERIALS_RE.finditer(obs):
+                        for tok in re.split(r'[,;]+', m.group(1) or ''):
+                            t_clean = tok.strip()
+                            if t_clean and _normalize_docs_search_text(t_clean) not in non_me_barcodes:
+                                add_s(t_clean)
+        else:
+            direct_ser = _extract_items_serials_py(doc.get('items'))
+            for ser in direct_ser:
+                add_s(ser)
+            if kind == 'Salida' and not direct_ser and doc.get('ean') and isinstance(doc.get('items'), list):
+                has_me = any(
+                    isinstance(it, dict) and (
+                        str(it.get('category') or '').strip() == 'ME'
+                        or str(catalog_by_sku.get(str(it.get('sku') or '').strip().upper(), {}).get('category') or '').strip() == 'ME'
+                    )
+                    for it in doc['items']
+                )
+                if has_me:
+                    for tok in re.split(r'[,;]+', str(doc.get('ean'))):
+                        t_clean = tok.strip()
+                        if t_clean and _normalize_docs_search_text(t_clean) not in non_me_barcodes:
+                            add_s(t_clean)
+
+        if doc.get('serial') is not None and str(doc.get('serial')).strip():
+            add_s(doc.get('serial'))
+
+        if kind == 'Reserva':
+            ref_sid = str(doc.get('salidaId') or '').strip().upper()
+            if ref_sid and ref_sid in salida_by_id:
+                for ser in _extract_items_serials_py(salida_by_id[ref_sid].get('items')):
+                    add_s(ser)
+            ship_ean = str(doc.get('shipEan') or '').strip()
+            if ship_ean:
+                h_sku_u = str(doc.get('sku') or '').strip().upper()
+                cat_p = catalog_by_sku.get(h_sku_u) if h_sku_u else None
+                if cat_p is not None:
+                    if str(cat_p.get('category') or '').strip() == 'ME':
+                        add_s(ship_ean)
+                elif _normalize_docs_search_text(ship_ean) not in non_me_barcodes:
+                    add_s(ship_ean)
+
+        return out_s
+
+    def matches_identity(doc: Dict[str, Any]) -> bool:
+        if not ident_norm:
+            return True
+        folios = [doc.get('id')] if doc.get('id') else []
+        nit_ccs = [v for v in (doc.get('nit'), doc.get('idCard'), doc.get('cc')) if v]
+        clients: List[str] = []
+        phones = [v for v in (doc.get('telefono'), doc.get('phone')) if v]
+
+        raw_client = str(doc.get('client') or '').strip()
+        if raw_client:
+            m = _DOCS_STRUCTURED_CLIENT_RE.match(raw_client)
+            if m:
+                if m.group(1) and m.group(1).strip():
+                    clients.append(m.group(1).strip())
+                if m.group(2) and m.group(2).strip():
+                    nit_ccs.append(m.group(2).strip())
+                if m.group(3) and m.group(3).strip():
+                    phones.append(m.group(3).strip())
+            else:
+                clients.append(raw_client)
+
+        if doc.get('name') and str(doc.get('name')).strip():
+            clients.append(str(doc.get('name')).strip())
+
+        return (
+            any(_matches_docs_code_py(v, ident_norm, ident_compact) for v in folios)
+            or any(_matches_docs_code_py(v, ident_norm, ident_compact) for v in nit_ccs)
+            or any(_matches_docs_text_py(v, ident_norm) for v in clients)
+            or any(_matches_docs_code_py(v, ident_norm, ident_compact) for v in phones)
+        )
+
+    def matches_product_or_serial(doc: Dict[str, Any]) -> bool:
+        if not prod_norm:
+            return True
+        # Agrupación estricta (nombre_producto ILIKE %q% OR serial ILIKE %q%)
+        has_name_match = any(_matches_docs_text_py(n, prod_norm) for n in get_doc_product_names(doc))
+        if has_name_match:
+            return True
+        return any(prod_norm in _normalize_docs_search_text(ser) for ser in get_doc_serials(doc))
+
+    filtered: List[Dict[str, Any]] = []
+    for doc in candidates:
+        doc_date_val = str(doc.get('date') or '').strip()
+        if clean_from and doc_date_val < clean_from:
+            continue
+        if clean_to and doc_date_val > clean_to:
+            continue
+        if active_pves_norm is not None:
+            doc_pve = str(doc.get('pve') or '').strip().lower()
+            if not doc_pve or doc_pve not in active_pves_norm:
+                continue
+        if not matches_product_or_serial(doc):
+            continue
+        if not matches_identity(doc):
+            continue
+        filtered.append(doc)
+
+    filtered.sort(key=lambda x: (str(x.get('date') or ''), str(x.get('id') or '')), reverse=True)
+    return filtered
+
+
+def search_created_documents(
+    *,
+    doc_type: str = 'Todos',
+    product_or_serial_q: str = '',
+    identity_q: str = '',
+    pves: Optional[List[str]] = None,
+    date_from: str = '',
+    date_to: str = '',
+) -> List[Dict[str, Any]]:
+    """
+    Consulta filtrada de Documentos Creados:
+    - En PostgreSQL ejecuta SQL nativo con DISTINCT ON + EXISTS + agrupación con paréntesis
+      AND (nombre ILIKE %q% OR serial ILIKE %q%) sin duplicar documentos con múltiples ítems/seriales.
+    - En SQLite / otros motores aplica la misma evaluación documental exacta sobre ORM.
+    """
+    if connection.vendor == 'postgresql':
+        sql, params = _build_pg_documents_search_sql(
+            doc_type=doc_type,
+            product_or_serial_q=product_or_serial_q,
+            identity_q=identity_q,
+            pves=pves,
+            date_from=date_from,
+            date_to=date_to,
+        )
+        results: List[Dict[str, Any]] = []
+        with connection.cursor() as cursor:
+            cursor.execute(sql, params)
+            for doc_kind, doc_id, doc_date, raw_payload in cursor.fetchall():
+                decoded = json.loads(raw_payload) if isinstance(raw_payload, (str, bytes)) else raw_payload
+                if not isinstance(decoded, dict):
+                    continue
+                entry = dict(decoded)
+                entry['id'] = doc_id
+                if doc_kind == 'Facturación':
+                    entry['subType'] = decoded.get('docType')
+                elif doc_kind == 'Reserva':
+                    entry['date'] = doc_date
+                entry['docType'] = doc_kind
+                results.append(entry)
+        return results
+
+    return _search_created_documents_python(
+        doc_type=doc_type,
+        product_or_serial_q=product_or_serial_q,
+        identity_q=identity_q,
+        pves=pves,
+        date_from=date_from,
+        date_to=date_to,
+    )

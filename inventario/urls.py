@@ -18,6 +18,7 @@ urlpatterns = [
     path('sync-metadata', views.sync_metadata, name='sync_metadata'),
 
     # Rutas transaccionales atómicas de Facturación e Inventario (consecutivos + idempotencia)
+    path('documentos/search', views.search_documentos_view, name='documentos-search'),
     path('facturacion/next-preview', views.facturacion_next_preview_view, name='facturacion-next-preview'),
     path('facturacion/create', views.create_factura_atomic_view, name='facturacion-create-atomic'),
     path('salidas/create-atomic', views.create_salida_atomic_view, name='salidas-create-atomic'),

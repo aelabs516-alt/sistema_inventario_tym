@@ -19,7 +19,7 @@ from .models import (
     AppUser, Product, Warehouse, Pve, Carrier, Seller,
     Ingreso, Salida, Traslado, Reserva, Factura, Garantia,
 )
-from .schemas import parse_login_payload, validate_and_sanitize_payload
+from .schemas import parse_login_payload, sanitize_scalar, validate_and_sanitize_payload
 from .serializers import ProductSerializer
 from .services import (
     BillingValidationError,
@@ -27,6 +27,8 @@ from .services import (
     create_factura_atomic,
     create_salida_and_optional_factura_atomic,
     get_next_consecutive_preview,
+    search_created_documents,
+    sync_linked_factura_serials_from_salida,
     sync_sequence_floor_if_needed,
     validate_inventory_document_deletion,
     validate_inventory_document_mutation,
@@ -749,6 +751,48 @@ def _is_active_user_admin(request) -> bool:
 @require_http_methods(["GET"])
 @never_cache
 @require_auth
+def search_documentos_view(request):
+    """
+    Endpoint de filtrado para el módulo Documentos Creados:
+    - Evalúa (nombre_producto ILIKE %q% OR serial ILIKE %q%) agrupado entre paréntesis
+      junto con los demás filtros AND (docType, pve, q/folio/cliente, dateFrom, dateTo).
+    - Previene documentos duplicados (DISTINCT / EXISTS) cuando varios ítems o seriales coinciden.
+    """
+    try:
+        doc_type = sanitize_scalar(request.GET.get('docType') or 'Todos')
+        product_or_serial_q = sanitize_scalar(
+            request.GET.get('productOrSerial')
+            or request.GET.get('product')
+            or ''
+        )
+        identity_q = sanitize_scalar(request.GET.get('q') or '')
+        date_from = sanitize_scalar(request.GET.get('dateFrom') or '')
+        date_to = sanitize_scalar(request.GET.get('dateTo') or '')
+
+        pves_param = request.GET.get('pves')
+        pves_list = None
+        if pves_param is not None:
+            raw_pves = sanitize_scalar(pves_param)
+            pves_list = [p.strip() for p in raw_pves.split(',') if p.strip()]
+
+        documents = search_created_documents(
+            doc_type=doc_type,
+            product_or_serial_q=product_or_serial_q,
+            identity_q=identity_q,
+            pves=pves_list,
+            date_from=date_from,
+            date_to=date_to,
+        )
+        return JsonResponse({'count': len(documents), 'documents': documents})
+    except (BillingValidationError, ValueError) as ve:
+        return JsonResponse({'error': str(ve)}, status=400)
+    except Exception as e:
+        return JsonResponse({'error': str(e)}, status=500)
+
+
+@require_http_methods(["GET"])
+@never_cache
+@require_auth
 def facturacion_next_preview_view(request):
     try:
         doc_type = request.GET.get('docType') or 'Cotización'
@@ -953,6 +997,8 @@ def api_resource(request, resource_name, resource_id=None):
                 if existing_obj is not None:
                     existing_obj.data = data
                     existing_obj.save()
+                    if resource_name == 'salidas' and isinstance(data, dict):
+                        sync_linked_factura_serials_from_salida(resource_id, data)
                 else:
                     created_obj = model_class.objects.create(id=resource_id, data=data)
                     if resource_name == 'facturacion':

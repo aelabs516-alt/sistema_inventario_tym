@@ -20,7 +20,10 @@ from .models import (
     Salida,
     Traslado,
 )
-from .services import _compute_live_stock_and_serials
+from .services import (
+    _build_pg_documents_search_sql,
+    _compute_live_stock_and_serials,
+)
 
 
 class SalidaCarrierGuidePdfTests(TestCase):
@@ -1344,5 +1347,442 @@ class StockSerialsSynchronizationTests(TestCase):
         self.assertEqual(refreshed["warehouse"], "Bodega Principal")
         self.assertEqual(refreshed["items"][0]["qty"], 4)
         self.assertEqual(refreshed["items"][0]["serials"], ["SN-1", "SN-2", "SN-3", "SN-4"])
+
+
+class DocumentosCreadosProductOrSerialSearchTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.admin_client = Client()
+        AppUser.objects.create(
+            id="admin@inventario.com",
+            data={
+                "email": "admin@inventario.com",
+                "username": "ADMIN",
+                "password": "StrongPassword2026!",
+                "name": "Admin",
+                "role": "Administrador",
+                "perms": [],
+            },
+        )
+        login_res = self.admin_client.post(
+            "/api/auth/login",
+            data=json.dumps({"email": "admin@inventario.com", "password": "StrongPassword2026!"}),
+            content_type="application/json",
+        )
+        self.assertEqual(login_res.status_code, 200)
+
+        # Catálogo: 2 equipos ME con seriales y 1 producto T&M con código EAN (no serial)
+        Product.objects.create(
+            id="ME-PAT-01",
+            data={
+                "sku": "ME-PAT-01",
+                "name": "Patinete Eléctrico Pro",
+                "category": "ME",
+                "barcode": "",
+            },
+        )
+        Product.objects.create(
+            id="ME-BICI-02",
+            data={
+                "sku": "ME-BICI-02",
+                "name": "Bicicleta Urbana Litio-Ion",
+                "category": "ME",
+                "barcode": "",
+            },
+        )
+        Product.objects.create(
+            id="TM-CABLE-01",
+            data={
+                "sku": "TM-CABLE-01",
+                "name": "Cable Cargador USB-C",
+                "category": "T&M",
+                "barcode": "7709988776655",
+            },
+        )
+
+        # Ingreso con múltiples ítems y múltiples seriales que comparten prefijo SN-PAT-2026
+        Ingreso.objects.create(
+            id="ING-0001",
+            data={
+                "id": "ING-0001",
+                "date": "2026-12-01",
+                "warehouse": "Bodega 1",
+                "condition": "Nuevo",
+                "items": [
+                    {
+                        "sku": "ME-PAT-01",
+                        "name": "Patinete Eléctrico Pro",
+                        "category": "ME",
+                        "qty": 3,
+                        "serials": ["SN-PAT-2026-001", "SN-PAT-2026-002", "SN-PAT-2026-003"],
+                    },
+                    {
+                        "sku": "ME-BICI-02",
+                        "name": "Bicicleta Urbana Litio-Ion",
+                        "category": "ME",
+                        "qty": 2,
+                        "serials": ["SN-PAT-2026-901", "SN-BICI-8842X"],
+                    },
+                ],
+            },
+        )
+        Ingreso.objects.create(
+            id="ING-0002",
+            data={
+                "id": "ING-0002",
+                "date": "2026-12-02",
+                "warehouse": "Bodega 1",
+                "condition": "Nuevo",
+                "items": [
+                    {
+                        "sku": "TM-CABLE-01",
+                        "name": "Cable Cargador USB-C",
+                        "category": "T&M",
+                        "qty": 10,
+                        "serials": [],
+                    }
+                ],
+            },
+        )
+
+        # Traslado únicamente del serial SN-PAT-2026-001
+        Traslado.objects.create(
+            id="TRA-0001",
+            data={
+                "id": "TRA-0001",
+                "date": "2026-12-03",
+                "originWarehouse": "Bodega 1",
+                "destWarehouse": "Bodega 2",
+                "items": [
+                    {
+                        "sku": "ME-PAT-01",
+                        "name": "Patinete Eléctrico Pro",
+                        "qty": 1,
+                        "serials": ["SN-PAT-2026-001"],
+                    }
+                ],
+            },
+        )
+
+        # Venta 1 + Factura 1 atómica para el serial SN-PAT-2026-001 (Cliente Carlos)
+        sale1_res = self.admin_client.post(
+            "/api/salidas/create-atomic",
+            data=json.dumps({
+                "idempotency_key": str(uuid.uuid4()),
+                "salida": {
+                    "date": "2026-12-05",
+                    "warehouse": "Bodega 2",
+                    "pve": "Local",
+                    "client": "Nombre: CARLOS PEREZ | Cédula: 10.102.020 | Contacto: 3001112233",
+                    "ean": "SN-PAT-2026-001",
+                    "items": [
+                        {
+                            "sku": "ME-PAT-01",
+                            "name": "Patinete Eléctrico Pro",
+                            "category": "ME",
+                            "qty": 1,
+                            "price": 1800000,
+                            "serials": ["SN-PAT-2026-001"],
+                        }
+                    ],
+                },
+                "factura": {
+                    "date": "2026-12-05",
+                    "docType": "Factura De Venta",
+                    "client": "CARLOS PEREZ",
+                    "nit": "10.102.020",
+                    "telefono": "3001112233",
+                    "direccion": "CALLE 10 # 20-30",
+                    "departamento": "Antioquia",
+                    "ciudad": "Medellín",
+                    "observaciones": "SERIALES / EAN: SN-PAT-2026-001",
+                    "items": [
+                        {
+                            "rowType": "catalog",
+                            "sku": "ME-PAT-01",
+                            "qty": 1,
+                            "desc": "PATINETE ELÉCTRICO PRO",
+                            "unitPrice": 1800000,
+                            "discount": 0,
+                            "serials": ["SN-PAT-2026-001"],
+                        }
+                    ],
+                },
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(sale1_res.status_code, 201)
+        self.sal1_id = sale1_res.json()["salida_id"]
+        self.fac1_id = sale1_res.json()["factura_id"]
+
+        # Venta 2 + Factura 2 atómica del MISMO producto ME-PAT-01 pero con OTRO serial (SN-PAT-2026-002, Cliente Ana)
+        sale2_res = self.admin_client.post(
+            "/api/salidas/create-atomic",
+            data=json.dumps({
+                "idempotency_key": str(uuid.uuid4()),
+                "salida": {
+                    "date": "2026-12-06",
+                    "warehouse": "Bodega 1",
+                    "pve": "Mercado Libre Flex",
+                    "ventaNum": "ML-99001",
+                    "client": "Nombre: ANA GOMEZ | Cédula: 43.555.666 | Contacto: 3109998877",
+                    "ean": "SN-PAT-2026-002",
+                    "items": [
+                        {
+                            "sku": "ME-PAT-01",
+                            "name": "Patinete Eléctrico Pro",
+                            "category": "ME",
+                            "qty": 1,
+                            "price": 1850000,
+                            "serials": ["SN-PAT-2026-002"],
+                        }
+                    ],
+                },
+                "factura": {
+                    "date": "2026-12-06",
+                    "docType": "Factura De Venta",
+                    "client": "ANA GOMEZ",
+                    "nit": "43.555.666",
+                    "telefono": "3109998877",
+                    "direccion": "CRA 50 # 10-15",
+                    "departamento": "Antioquia",
+                    "ciudad": "Envigado",
+                    "observaciones": "SERIALES / EAN: SN-PAT-2026-002",
+                    "items": [
+                        {
+                            "rowType": "catalog",
+                            "sku": "ME-PAT-01",
+                            "qty": 1,
+                            "desc": "PATINETE ELÉCTRICO PRO",
+                            "unitPrice": 1850000,
+                            "discount": 0,
+                            "serials": ["SN-PAT-2026-002"],
+                        }
+                    ],
+                },
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(sale2_res.status_code, 201)
+        self.sal2_id = sale2_res.json()["salida_id"]
+        self.fac2_id = sale2_res.json()["factura_id"]
+
+        # Cotización del mismo producto (sin serial facturado)
+        cot_res = self.admin_client.post(
+            "/api/facturacion/create",
+            data=json.dumps({
+                "idempotency_key": str(uuid.uuid4()),
+                "document": {
+                    "date": "2026-12-07",
+                    "docType": "Cotización",
+                    "client": "EMPRESA DEMO",
+                    "nit": "900123456",
+                    "items": [
+                        {
+                            "rowType": "catalog",
+                            "qty": 1,
+                            "desc": "PATINETE ELÉCTRICO PRO",
+                            "unitPrice": 1900000,
+                            "discount": 0,
+                        }
+                    ],
+                },
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(cot_res.status_code, 201)
+        self.cot_id = cot_res.json()["id"]
+
+        # Reserva enviada ME (con serial SN-BICI-8842X) y Reserva enviada T&M (con EAN, no serial)
+        Reserva.objects.create(
+            id="RES-0002",
+            data={
+                "id": "RES-0002",
+                "date": "2026-12-04",
+                "shipDate": "2026-12-08",
+                "name": "LUIS ROJAS",
+                "idCard": "71222333",
+                "phone": "3204445566",
+                "sku": "ME-BICI-02",
+                "amount": 2500000,
+                "shipEan": "SN-BICI-8842X",
+                "archived": True,
+            },
+        )
+        Reserva.objects.create(
+            id="RES-0003",
+            data={
+                "id": "RES-0003",
+                "date": "2026-12-04",
+                "shipDate": "2026-12-08",
+                "name": "MARTA DIAZ",
+                "idCard": "52111222",
+                "phone": "3157778899",
+                "sku": "TM-CABLE-01",
+                "amount": 45000,
+                "shipEan": "7709988776655",
+                "archived": True,
+            },
+        )
+
+        # Rótulo ME con serial SN-PAT-2026-001
+        AppUser.objects.create(
+            id="SYSTEM_METADATA",
+            data={
+                "rotulos": [
+                    {
+                        "id": "ROT-0001",
+                        "date": "2026-12-05",
+                        "docType": "Rotulo",
+                        "labelType": "ME",
+                        "name": "CARLOS PEREZ",
+                        "cc": "10.102.020",
+                        "phone": "3001112233",
+                        "city": "Medellín - Antioquia",
+                        "address": "CALLE 10 # 20-30",
+                        "sku": "ME-PAT-01",
+                        "prodName": "Patinete Eléctrico Pro",
+                        "serial": "SN-PAT-2026-001",
+                        "carrier": "Coordinadora",
+                    }
+                ]
+            },
+        )
+
+    def test_search_by_product_name_keeps_working_across_all_document_types(self):
+        res = self.admin_client.get("/api/documentos/search", {"productOrSerial": "patinete electrico"})
+        self.assertEqual(res.status_code, 200)
+        docs = res.json()["documents"]
+        returned_keys = {(d["docType"], d["id"]) for d in docs}
+        expected_keys = {
+            ("Ingreso", "ING-0001"),
+            ("Traslado", "TRA-0001"),
+            ("Salida", self.sal1_id),
+            ("Facturación", self.fac1_id),
+            ("Salida", self.sal2_id),
+            ("Facturación", self.fac2_id),
+            ("Facturación", self.cot_id),
+            ("Rótulo", "ROT-0001"),
+        }
+        self.assertEqual(returned_keys, expected_keys)
+        self.assertEqual(len(docs), len(expected_keys))
+
+    def test_search_by_full_and_partial_serial_returns_only_documents_with_that_serial(self):
+        # 1. Búsqueda por serial completo (insensible a mayúsculas/minúsculas)
+        res_full = self.admin_client.get("/api/documentos/search", {"productOrSerial": "sn-pat-2026-001"})
+        self.assertEqual(res_full.status_code, 200)
+        docs_full = res_full.json()["documents"]
+        keys_full = {(d["docType"], d["id"]) for d in docs_full}
+
+        # Trae únicamente los documentos donde se ingresó, trasladó, vendió, facturó y rotuló SN-PAT-2026-001
+        self.assertEqual(
+            keys_full,
+            {
+                ("Ingreso", "ING-0001"),
+                ("Traslado", "TRA-0001"),
+                ("Salida", self.sal1_id),
+                ("Facturación", self.fac1_id),
+                ("Rótulo", "ROT-0001"),
+            },
+        )
+        # NO incluye SAL-2, FAC-2 ni COT aunque son del mismo producto Patinete Eléctrico Pro
+        self.assertNotIn(("Salida", self.sal2_id), keys_full)
+        self.assertNotIn(("Facturación", self.fac2_id), keys_full)
+        self.assertNotIn(("Facturación", self.cot_id), keys_full)
+
+        # 2. Búsqueda por serial parcial ("8842x") -> únicamente Ingreso ING-0001 y Reserva ME RES-0002
+        res_partial = self.admin_client.get("/api/documentos/search", {"productOrSerial": "8842x"})
+        self.assertEqual(res_partial.status_code, 200)
+        keys_partial = {(d["docType"], d["id"]) for d in res_partial.json()["documents"]}
+        self.assertEqual(keys_partial, {("Ingreso", "ING-0001"), ("Reserva", "RES-0002")})
+
+        # 3. Un código EAN de producto T&M en Reserva (shipEan) NO se confunde con un serial ME
+        res_ean = self.admin_client.get("/api/documentos/search", {"productOrSerial": "7709988776655"})
+        self.assertEqual(res_ean.status_code, 200)
+        self.assertEqual(res_ean.json()["documents"], [])
+
+    def test_grouped_or_condition_preserves_and_filters_type_pve_dates_and_identity(self):
+        # Serial parcial "2026-00" coincide con 001 y 002, pero combinado con Tipo=Facturación y Cliente=ANA
+        # el OR agrupado (nombre OR serial) NO debe anular los filtros AND
+        res = self.admin_client.get(
+            "/api/documentos/search",
+            {
+                "productOrSerial": "2026-00",
+                "docType": "Facturación",
+                "q": "ANA GOMEZ",
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        docs = res.json()["documents"]
+        self.assertEqual([(d["docType"], d["id"]) for d in docs], [("Facturación", self.fac2_id)])
+
+        # Combinado con PVE="Local" -> únicamente SAL-0001
+        res_pve = self.admin_client.get(
+            "/api/documentos/search",
+            {
+                "productOrSerial": "sn-pat-2026",
+                "pves": "Local",
+            },
+        )
+        self.assertEqual(res_pve.status_code, 200)
+        self.assertEqual(
+            [(d["docType"], d["id"]) for d in res_pve.json()["documents"]],
+            [("Salida", self.sal1_id)],
+        )
+
+    def test_multiple_matching_items_and_serials_in_same_document_never_produce_duplicates(self):
+        # ING-0001 tiene 2 ítems distintos y 4 seriales que contienen "SN-PAT-2026"
+        res = self.admin_client.get("/api/documentos/search", {"productOrSerial": "SN-PAT-2026"})
+        self.assertEqual(res.status_code, 200)
+        docs = res.json()["documents"]
+        doc_keys = [(d["docType"], d["id"]) for d in docs]
+        self.assertEqual(len(doc_keys), len(set(doc_keys)), "No deben generarse filas duplicadas por múltiples seriales/ítems")
+        self.assertEqual(doc_keys.count(("Ingreso", "ING-0001")), 1)
+
+    def test_admin_editing_salida_serials_syncs_linked_factura_search(self):
+        # Cambiar en SAL-2 (Bodega 1, donde SN-PAT-2026-003 está disponible) el serial de 002 a 003
+        sal_obj = Salida.objects.get(id=self.sal2_id)
+        updated_sal = dict(sal_obj.data)
+        updated_sal["items"] = [dict(updated_sal["items"][0], serials=["SN-PAT-2026-003"])]
+        updated_sal["ean"] = "SN-PAT-2026-003"
+        updated_sal["_isEdit"] = True
+
+        put_res = self.admin_client.put(
+            f"/api/salidas/{self.sal2_id}",
+            data=json.dumps(updated_sal),
+            content_type="application/json",
+        )
+        self.assertEqual(put_res.status_code, 200)
+
+        # Ahora buscar 2026-003 debe traer tanto SAL-2 como FAC-2, y 2026-002 ya no debe traer FAC-2 ni SAL-2
+        res_new = self.admin_client.get("/api/documentos/search", {"productOrSerial": "SN-PAT-2026-003"})
+        keys_new = {(d["docType"], d["id"]) for d in res_new.json()["documents"]}
+        self.assertIn(("Salida", self.sal2_id), keys_new)
+        self.assertIn(("Facturación", self.fac2_id), keys_new)
+
+        res_old = self.admin_client.get("/api/documentos/search", {"productOrSerial": "SN-PAT-2026-002"})
+        keys_old = {(d["docType"], d["id"]) for d in res_old.json()["documents"]}
+        self.assertNotIn(("Salida", self.sal2_id), keys_old)
+        self.assertNotIn(("Facturación", self.fac2_id), keys_old)
+
+    def test_postgresql_sql_builder_uses_distinct_exists_escaped_ilike_and_parenthesized_or(self):
+        sql, params = _build_pg_documents_search_sql(
+            doc_type="Facturación",
+            product_or_serial_q="SN_2026%01",
+            identity_q="10.102.020",
+            pves=["Local"],
+            date_from="2026-12-01",
+            date_to="2026-12-31",
+        )
+        # Verificar paridad exacta de placeholders %s vs parámetros, paréntesis balanceados, DISTINCT ON y EXISTS
+        self.assertEqual(sql.count("%s"), len(params))
+        self.assertEqual(sql.count("("), sql.count(")"))
+        self.assertIn("SELECT DISTINCT ON (doc_kind, upper(doc_id))", sql)
+        self.assertIn("EXISTS (", sql)
+        self.assertIn("ILIKE %s ESCAPE", sql)
+        self.assertIn("AND d.doc_kind = %s", sql)
+        # Verificar escape literal de comodines _ y % en el patrón ILIKE
+        self.assertTrue(any(isinstance(p, str) and r"%sn\_2026\%01%" in p.lower() for p in params))
+
 
 

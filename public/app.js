@@ -5842,6 +5842,13 @@ function matchesDocsTextField(fieldVal, queryNorm) {
   return Boolean(queryWords && fieldWords && fieldWords.includes(queryWords));
 }
 
+function matchesDocsSerialField(serialVal, queryNorm) {
+  if (!queryNorm) return false;
+  const serialNorm = normalizeDocsSearchText(serialVal);
+  if (!serialNorm) return false;
+  return serialNorm.includes(queryNorm);
+}
+
 function buildProductCatalogBySkuMap(productsList) {
   const map = new Map();
   (productsList || []).forEach(p => {
@@ -5850,6 +5857,178 @@ function buildProductCatalogBySkuMap(productsList) {
     }
   });
   return map;
+}
+
+function buildDocsSerialLookupContext(stateObj, productBySku) {
+  const salidaById = new Map();
+  const salidasByFacturaId = new Map();
+  const nonMeBarcodesSet = new Set();
+
+  ((stateObj && stateObj.products) || []).forEach(p => {
+    if (!p) return;
+    const cat = String(p.category || "").trim().toUpperCase();
+    const bc = normalizeDocsSearchText(p.barcode);
+    if (bc && cat !== "ME") {
+      nonMeBarcodesSet.add(bc);
+    }
+  });
+
+  ((stateObj && stateObj.salidas) || []).forEach(sal => {
+    if (!sal || typeof sal !== "object") return;
+    const salId = String(sal.id || "").trim();
+    if (salId) {
+      salidaById.set(salId.toUpperCase(), sal);
+    }
+    const facId = String(sal.facturaId || "").trim();
+    if (facId) {
+      const key = facId.toUpperCase();
+      if (!salidasByFacturaId.has(key)) {
+        salidasByFacturaId.set(key, []);
+      }
+      salidasByFacturaId.get(key).push(sal);
+    }
+  });
+
+  return {
+    productBySku: productBySku || new Map(),
+    salidaById,
+    salidasByFacturaId,
+    nonMeBarcodesSet
+  };
+}
+
+function extractItemsSerialsList(itemsArray, pushSerialFn) {
+  if (!Array.isArray(itemsArray)) return 0;
+  let added = 0;
+  itemsArray.forEach(item => {
+    if (!item || typeof item !== "object") return;
+    if (item.rowType === "shipping") return;
+    if (typeof inferFacturaItemRowType === "function" && inferFacturaItemRowType(item) === "shipping") {
+      return;
+    }
+    if (Array.isArray(item.serials)) {
+      item.serials.forEach(s => {
+        if (pushSerialFn(s)) added++;
+      });
+    } else if (typeof item.serials === "string" && item.serials.trim()) {
+      item.serials.split(/[\n,;]+/).forEach(s => {
+        if (pushSerialFn(s)) added++;
+      });
+    }
+    if (item.serial !== undefined && item.serial !== null && String(item.serial).trim()) {
+      if (pushSerialFn(item.serial)) added++;
+    }
+  });
+  return added;
+}
+
+const _DOCS_OBS_SERIALS_LINE_RE = /SERIAL(?:ES)?(?:\s*\/\s*EAN)?\s*:\s*([^\r\n]+)/gi;
+
+function getDocumentAssociatedSerials(doc, serialLookupCtx = null) {
+  if (!doc || typeof doc !== "object") return [];
+  const ctx = serialLookupCtx || {
+    productBySku: new Map(),
+    salidaById: new Map(),
+    salidasByFacturaId: new Map(),
+    nonMeBarcodesSet: new Set()
+  };
+  const seen = new Set();
+  const serials = [];
+  const pushSerial = (rawVal) => {
+    const clean = String(rawVal ?? "").trim();
+    if (!clean) return false;
+    const normKey = clean.toLowerCase();
+    if (seen.has(normKey)) return false;
+    seen.add(normKey);
+    serials.push(clean);
+    return true;
+  };
+
+  const isFacturaDoc = doc.docType === "Facturación" || doc.docType === "Facturacion";
+
+  if (isFacturaDoc) {
+    const linkedSalidas = [];
+    const refSalId = String(doc.salidaId || doc.salida_ref_id || "").trim().toUpperCase();
+    if (refSalId && ctx.salidaById && ctx.salidaById.has(refSalId)) {
+      linkedSalidas.push(ctx.salidaById.get(refSalId));
+    }
+    const docIdUpper = String(doc.id || "").trim().toUpperCase();
+    if (docIdUpper && ctx.salidasByFacturaId && ctx.salidasByFacturaId.has(docIdUpper)) {
+      ctx.salidasByFacturaId.get(docIdUpper).forEach(s => {
+        if (!linkedSalidas.includes(s)) linkedSalidas.push(s);
+      });
+    }
+
+    linkedSalidas.forEach(linkedSal => {
+      extractItemsSerialsList(linkedSal.items, pushSerial);
+    });
+
+    if (linkedSalidas.length === 0) {
+      const directCount = extractItemsSerialsList(doc.items, pushSerial);
+      if (directCount === 0) {
+        const obsText = String(doc.observaciones || doc.notes || "");
+        if (obsText) {
+          _DOCS_OBS_SERIALS_LINE_RE.lastIndex = 0;
+          let m;
+          while ((m = _DOCS_OBS_SERIALS_LINE_RE.exec(obsText)) !== null) {
+            String(m[1] || "").split(/[,;]+/).forEach(token => {
+              const tClean = token.trim();
+              const tNorm = normalizeDocsSearchText(tClean);
+              if (tClean && !(ctx.nonMeBarcodesSet && ctx.nonMeBarcodesSet.has(tNorm))) {
+                pushSerial(tClean);
+              }
+            });
+          }
+        }
+      }
+    }
+  } else {
+    const itemSerialsCount = extractItemsSerialsList(doc.items, pushSerial);
+
+    if (doc.docType === "Salida" && itemSerialsCount === 0 && doc.ean && Array.isArray(doc.items)) {
+      const hasMeItem = doc.items.some(it => {
+        if (!it) return false;
+        if (String(it.category || "").trim() === "ME") return true;
+        const p = it.sku && ctx.productBySku ? ctx.productBySku.get(String(it.sku).trim().toUpperCase()) : null;
+        return Boolean(p && String(p.category || "").trim() === "ME");
+      });
+      if (hasMeItem) {
+        String(doc.ean).split(/[,;]+/).forEach(token => {
+          const tClean = token.trim();
+          const tNorm = normalizeDocsSearchText(tClean);
+          if (tClean && !(ctx.nonMeBarcodesSet && ctx.nonMeBarcodesSet.has(tNorm))) {
+            pushSerial(tClean);
+          }
+        });
+      }
+    }
+  }
+
+  if (doc.serial !== undefined && doc.serial !== null && String(doc.serial).trim()) {
+    pushSerial(doc.serial);
+  }
+
+  if (doc.docType === "Reserva") {
+    const refSalId = String(doc.salidaId || "").trim().toUpperCase();
+    if (refSalId && ctx.salidaById && ctx.salidaById.has(refSalId)) {
+      extractItemsSerialsList(ctx.salidaById.get(refSalId).items, pushSerial);
+    }
+    const shipSerialCandidate = String(doc.shipEan || "").trim();
+    if (shipSerialCandidate) {
+      const headerSku = String(doc.sku || "").trim().toUpperCase();
+      const catProd = headerSku && ctx.productBySku ? ctx.productBySku.get(headerSku) : null;
+      const shipNorm = normalizeDocsSearchText(shipSerialCandidate);
+      if (catProd) {
+        if (String(catProd.category || "").trim() === "ME") {
+          pushSerial(shipSerialCandidate);
+        }
+      } else if (!(ctx.nonMeBarcodesSet && ctx.nonMeBarcodesSet.has(shipNorm))) {
+        pushSerial(shipSerialCandidate);
+      }
+    }
+  }
+
+  return serials;
 }
 
 function getDocumentAssociatedProductNames(doc, productBySku) {
@@ -5900,11 +6079,14 @@ function getDocumentAssociatedProductNames(doc, productBySku) {
   return names;
 }
 
-function documentMatchesProductQuery(doc, productQueryNorm, productBySku) {
+function documentMatchesProductQuery(doc, productQueryNorm, productBySku, serialLookupCtx = null) {
   if (!productQueryNorm) return true;
   const productNames = getDocumentAssociatedProductNames(doc, productBySku);
-  if (productNames.length === 0) return false;
-  return productNames.some(pName => matchesDocsTextField(pName, productQueryNorm));
+  const matchesProductName = productNames.some(pName => matchesDocsTextField(pName, productQueryNorm));
+  if (matchesProductName) return true;
+
+  const docSerials = getDocumentAssociatedSerials(doc, serialLookupCtx || { productBySku });
+  return docSerials.some(serial => matchesDocsSerialField(serial, productQueryNorm));
 }
 
 function extractDocSearchIdentityFields(doc) {
@@ -5959,23 +6141,35 @@ function renderDocumentsHistory() {
   const typeFilterEl = document.getElementById("filter-docs-type");
   const typeFilter = typeFilterEl ? typeFilterEl.value : "Todos";
   const productBySku = buildProductCatalogBySkuMap(State.products);
+  const serialLookupCtx = buildDocsSerialLookupContext(State, productBySku);
 
-  // Consolidar todos los documentos en una sola lista respetando el filtro Tipo Documento
+  // Consolidar todos los documentos en una sola lista sin duplicados (DISTINCT por docType + id)
   let allDocs = [];
+  const seenDocKeys = new Set();
+  const pushUniqueDoc = (docObj) => {
+    if (!docObj || typeof docObj !== "object") return;
+    const cleanId = String(docObj.id || "").trim();
+    if (cleanId) {
+      const uniqueKey = `${docObj.docType || ""}::${cleanId.toUpperCase()}`;
+      if (seenDocKeys.has(uniqueKey)) return;
+      seenDocKeys.add(uniqueKey);
+    }
+    allDocs.push(docObj);
+  };
 
   if (typeFilter === "Todos" || typeFilter === "Ingreso") {
-    (State.ingresos || []).forEach(d => allDocs.push({ ...d, docType: "Ingreso" }));
+    (State.ingresos || []).forEach(d => d && pushUniqueDoc({ ...d, docType: "Ingreso" }));
   }
   if (typeFilter === "Todos" || typeFilter === "Salida") {
-    (State.salidas || []).forEach(d => allDocs.push({ ...d, docType: "Salida" }));
+    (State.salidas || []).forEach(d => d && pushUniqueDoc({ ...d, docType: "Salida" }));
   }
   if (typeFilter === "Todos" || typeFilter === "Traslado") {
-    (State.traslados || []).forEach(d => allDocs.push({ ...d, docType: "Traslado" }));
+    (State.traslados || []).forEach(d => d && pushUniqueDoc({ ...d, docType: "Traslado" }));
   }
   if (typeFilter === "Todos" || typeFilter === "Reserva") {
     (State.reservas || []).forEach((d, idx) => {
       if (d && d.archived) {
-        allDocs.push({
+        pushUniqueDoc({
           ...d,
           id: d.id || `RES-${String(idx + 1).padStart(4, "0")}`,
           docType: "Reserva",
@@ -5985,11 +6179,12 @@ function renderDocumentsHistory() {
     });
   }
   if (typeFilter === "Todos" || typeFilter === "Rotulo") {
-    (State.rotulos || []).forEach(d => allDocs.push({ ...d, docType: "Rótulo" }));
+    (State.rotulos || []).forEach(d => d && pushUniqueDoc({ ...d, docType: "Rótulo" }));
   }
   if (typeFilter === "Todos" || typeFilter === "Facturación") {
     (State.facturacion || []).forEach(d => {
-      allDocs.push({
+      if (!d) return;
+      pushUniqueDoc({
         ...d,
         docType: "Facturación",
         subType: d.docType
@@ -6009,8 +6204,8 @@ function renderDocumentsHistory() {
   }
 
   // Aplicar filtros de búsqueda activa:
-  // 1) "Nombre de Producto": relación documento -> detalle/ítems -> producto (parcial, insensible a mayúsculas/acentos)
-  // 2) "Folio, NIT / CC, Cliente o Teléfono": OR estricto entre esos 4 campos exactos, agrupado con AND frente a los demás filtros
+  // 1) "Nombre del producto o serial": (nombre ILIKE %q% OR serial ILIKE %q%) evaluado con EXISTS por documento (sin duplicar filas)
+  // 2) "Folio, NIT / CC, Cliente o Teléfono": OR estricto entre esos 4 campos, agrupado con AND frente a los demás filtros
   const generalInputVal = document.getElementById("search-docs-input")?.value || "";
   const productInputVal = document.getElementById("search-docs-product")?.value || "";
   const generalSearchQ = normalizeDocsSearchText(generalInputVal);
@@ -6019,9 +6214,9 @@ function renderDocumentsHistory() {
 
   if (generalSearchQ || productSearchQ) {
     allDocs = allDocs.filter(doc => {
-      const matchesProductFilter = !productSearchQ || documentMatchesProductQuery(doc, productSearchQ, productBySku);
+      const matchesProductOrSerialFilter = !productSearchQ || documentMatchesProductQuery(doc, productSearchQ, productBySku, serialLookupCtx);
       const matchesIdentityFilter = !generalSearchQ || documentMatchesIdentityQuery(doc, generalSearchQ, generalSearchCompact);
-      return matchesProductFilter && matchesIdentityFilter;
+      return matchesProductOrSerialFilter && matchesIdentityFilter;
     });
   }
 
@@ -13393,13 +13588,20 @@ function initVentaFacturaModalBindings() {
         if (rowType === "sale" && typeof it.saleIndex === "number" && clonedDraftItems[it.saleIndex]) {
           clonedDraftItems[it.saleIndex].price = Math.max(0, unitPrice - discount);
         }
-        return {
+        const itemEntry = {
           rowType: rowType === "sale" ? "catalog" : rowType,
           qty: qty,
           desc: rowType === "shipping" ? "Envío" : String(it.desc || "").trim().toUpperCase(),
           unitPrice: unitPrice,
           discount: discount
         };
+        if (rowType !== "shipping" && it.sku) {
+          itemEntry.sku = String(it.sku).trim();
+        }
+        if (rowType !== "shipping" && Array.isArray(it.serials) && it.serials.length > 0) {
+          itemEntry.serials = it.serials.map(s => String(s || "").trim()).filter(Boolean);
+        }
+        return itemEntry;
       });
 
       const updatedClientSummary = `Nombre: ${nombre} | Cédula: ${nit} | Contacto: ${telefono}`;
@@ -13578,7 +13780,8 @@ function openVentaFacturaModal(draft) {
     qty: Number(it.qty) || 1,
     desc: it.name || it.sku,
     unitPrice: Number(it.price) || 0,
-    discount: 0
+    discount: 0,
+    serials: Array.isArray(it.serials) ? [...it.serials] : []
   }));
   renderVentaFacturaModalItems();
 
