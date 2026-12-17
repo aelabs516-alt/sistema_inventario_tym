@@ -1,6 +1,7 @@
 import json
 import re
 from functools import wraps
+from typing import List, Optional
 from urllib.parse import unquote
 from django.db import IntegrityError, connection, transaction
 from django.db.models import Q
@@ -27,6 +28,7 @@ from .services import (
     create_factura_atomic,
     create_salida_and_optional_factura_atomic,
     get_next_consecutive_preview,
+    query_stock_table_summary,
     search_created_documents,
     sync_linked_factura_serials_from_salida,
     sync_sequence_floor_if_needed,
@@ -784,6 +786,58 @@ def search_documentos_view(request):
             date_to=date_to,
         )
         return JsonResponse({'count': len(documents), 'documents': documents})
+    except (BillingValidationError, ValueError) as ve:
+        return JsonResponse({'error': str(ve)}, status=400)
+    except Exception as e:
+        return JsonResponse({'error': str(e)}, status=500)
+
+
+@require_http_methods(["GET"])
+@never_cache
+@require_auth
+def stock_summary_view(request):
+    """
+    Endpoint de consulta consistente para el módulo Stock:
+    calcula `total` acumulado según las bodegas y filtros activos, junto con el
+    desglose de `stock_fisico` por bodega, soportando ordenamiento y paginación.
+    """
+    try:
+        def _split_csv_param(param_name: str) -> Optional[List[str]]:
+            raw_list = request.GET.getlist(param_name)
+            if not raw_list:
+                return None
+            items: List[str] = []
+            for entry in raw_list:
+                clean_entry = sanitize_scalar(entry)
+                for part in str(clean_entry or '').split(','):
+                    p_trim = part.strip()
+                    if p_trim:
+                        items.append(p_trim)
+            return items
+
+        categories = _split_csv_param('categories')
+        warehouses = _split_csv_param('warehouses')
+        products = _split_csv_param('products')
+        product_name = sanitize_scalar(request.GET.get('productName') or request.GET.get('q') or '')
+        sort_by = sanitize_scalar(request.GET.get('sortBy') or 'producto')
+        sort_order = sanitize_scalar(request.GET.get('sortOrder') or 'asc')
+
+        raw_page = request.GET.get('page')
+        raw_page_size = request.GET.get('pageSize')
+        page_num = int(raw_page) if raw_page not in (None, '') else None
+        page_size_num = int(raw_page_size) if raw_page_size not in (None, '') else None
+
+        summary = query_stock_table_summary(
+            categories=categories,
+            warehouses=warehouses,
+            products=products,
+            product_name=product_name,
+            sort_by=sort_by,
+            sort_order=sort_order,
+            page=page_num,
+            page_size=page_size_num,
+        )
+        return JsonResponse(summary)
     except (BillingValidationError, ValueError) as ve:
         return JsonResponse({'error': str(ve)}, status=400)
     except Exception as e:

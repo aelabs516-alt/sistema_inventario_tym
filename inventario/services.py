@@ -33,6 +33,7 @@ from .models import (
     Reserva,
     Salida,
     Traslado,
+    Warehouse,
     extract_factura_consecutive,
     extract_salida_series_and_consecutive,
     normalize_factura_doc_type,
@@ -2102,3 +2103,176 @@ def search_created_documents(
         date_from=date_from,
         date_to=date_to,
     )
+
+
+def query_stock_table_summary(
+    *,
+    categories: Optional[List[str]] = None,
+    warehouses: Optional[List[str]] = None,
+    products: Optional[List[str]] = None,
+    product_name: str = '',
+    sort_by: str = 'producto',
+    sort_order: str = 'asc',
+    page: Optional[int] = None,
+    page_size: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Calcula el listado del módulo Stock de forma consistente con la tabla UI:
+    - Filtra productos por categoría, selección de SKUs y búsqueda textual (nombre o SKU).
+    - Calcula `total` sumando únicamente las bodegas incluidas por el filtro activo
+      (todas las bodegas si no hay filtro, varias si se seleccionan varias, o 1 si se filtra por 1).
+    - Mantiene `stock_fisico` desglosado por cada bodega incluida (junto con seriales ME disponibles).
+    - Aplica ordenamiento (`producto`, `categoria`, `total`) sobre el total filtrado antes de paginar,
+      garantizando que la paginación, el ordenamiento y los filtros nunca entren en conflicto.
+    """
+    clean_categories = {str(c).strip() for c in (categories or []) if str(c or '').strip()}
+    clean_products_upper = {str(s).strip().upper() for s in (products or []) if str(s or '').strip()}
+    clean_name_norm = _normalize_docs_search_text(product_name)
+    clean_warehouses_filter = list(dict.fromkeys(
+        str(w).strip() for w in (warehouses or []) if str(w or '').strip()
+    ))
+
+    base_warehouses: List[str] = []
+    for w_id, w_data in Warehouse.objects.only('id', 'data').values_list('id', 'data'):
+        if isinstance(w_data, str) and w_data.strip():
+            wh_name = w_data.strip()
+        elif isinstance(w_data, dict) and str(w_data.get('name') or '').strip():
+            wh_name = str(w_data.get('name')).strip()
+        else:
+            wh_name = str(w_id or '').strip()
+        if wh_name and wh_name not in base_warehouses:
+            base_warehouses.append(wh_name)
+
+    matched_products: List[Dict[str, Any]] = []
+    target_skus: Set[str] = set()
+    catalog_by_sku: Dict[str, Dict[str, Any]] = {}
+
+    for pid, pdata in Product.objects.only('id', 'data').values_list('id', 'data'):
+        if not isinstance(pdata, dict):
+            continue
+        sku = str(pdata.get('sku') or pid or '').strip()
+        if not sku:
+            continue
+        sku_upper = sku.upper()
+        name = str(pdata.get('name') or sku).strip()
+        category = str(pdata.get('category') or '').strip()
+
+        if clean_products_upper and sku_upper not in clean_products_upper:
+            continue
+        if clean_categories and category not in clean_categories:
+            continue
+        if clean_name_norm:
+            if clean_name_norm not in _normalize_docs_search_text(name) and clean_name_norm not in _normalize_docs_search_text(sku):
+                continue
+
+        prod_entry = dict(pdata)
+        prod_entry['sku'] = sku
+        prod_entry['name'] = name
+        prod_entry['category'] = category
+        matched_products.append(prod_entry)
+        target_skus.add(sku)
+        catalog_by_sku[sku_upper] = prod_entry
+
+    live_stock, live_serials = _compute_live_stock_and_serials(
+        target_skus=target_skus,
+        catalog_by_sku=catalog_by_sku,
+    ) if target_skus else ({}, {})
+
+    # Si no existen filas en la tabla warehouses pero sí movimientos con bodega, descubrirlas ordenadamente
+    if not base_warehouses:
+        discovered: List[str] = []
+        for sku_wh_map in live_stock.values():
+            for wh_k in sku_wh_map.keys():
+                clean_wh_k = str(wh_k or '').strip()
+                if clean_wh_k and clean_wh_k not in discovered:
+                    discovered.append(clean_wh_k)
+        base_warehouses = sorted(discovered)
+
+    is_consolidated = len(clean_warehouses_filter) == 0
+    if is_consolidated:
+        warehouses_to_list = list(base_warehouses)
+    else:
+        selected_set = set(clean_warehouses_filter)
+        ordered_selected = [w for w in base_warehouses if w in selected_set]
+        for w in clean_warehouses_filter:
+            if w not in ordered_selected:
+                ordered_selected.append(w)
+        warehouses_to_list = ordered_selected
+
+    rows: List[Dict[str, Any]] = []
+    for p in matched_products:
+        sku = p['sku']
+        sku_stock_map = live_stock.get(sku, {})
+        sku_serials_map = live_serials.get(sku, {})
+
+        if is_consolidated:
+            extra_whs = [
+                str(w).strip()
+                for w, q in sku_stock_map.items()
+                if str(w or '').strip()
+                and str(w).strip() not in base_warehouses
+                and int(q or 0) != 0
+            ]
+            included_warehouses = list(base_warehouses) + extra_whs
+        else:
+            included_warehouses = warehouses_to_list
+
+        total_qty = 0
+        breakdown: List[Dict[str, Any]] = []
+        for wh in included_warehouses:
+            qty = int(sku_stock_map.get(wh, 0) or 0)
+            total_qty += qty
+            item_breakdown: Dict[str, Any] = {
+                'warehouse': wh,
+                'qty': qty,
+            }
+            if p['category'] == 'ME':
+                item_breakdown['serials'] = sorted(sku_serials_map.get(wh, set()))
+            breakdown.append(item_breakdown)
+
+        rows.append({
+            'sku': sku,
+            'name': p['name'],
+            'category': p['category'],
+            'bodega': 'GLOBAL' if is_consolidated else ', '.join(included_warehouses),
+            'total': total_qty,
+            'stock_fisico': breakdown,
+        })
+
+    clean_sort = str(sort_by or 'producto').strip().lower()
+    is_desc = str(sort_order or 'asc').strip().lower() == 'desc'
+
+    if clean_sort == 'total':
+        rows.sort(key=lambda r: _normalize_docs_search_text(r['name']))
+        rows.sort(key=lambda r: r['total'], reverse=is_desc)
+    elif clean_sort == 'categoria':
+        rows.sort(key=lambda r: _normalize_docs_search_text(r['name']))
+        rows.sort(key=lambda r: _normalize_docs_search_text(r['category']), reverse=is_desc)
+    else:
+        rows.sort(key=lambda r: _normalize_docs_search_text(r['name']), reverse=is_desc)
+
+    total_count = len(rows)
+    grand_total_units = sum(r['total'] for r in rows)
+
+    if page is not None or page_size is not None:
+        eff_page = max(1, int(page or 1))
+        eff_size = max(1, min(1000, int(page_size or 50)))
+        total_pages = max(1, (total_count + eff_size - 1) // eff_size)
+        start_idx = (eff_page - 1) * eff_size
+        paginated_rows = rows[start_idx:start_idx + eff_size]
+    else:
+        eff_page = 1
+        eff_size = total_count if total_count > 0 else 1
+        total_pages = 1
+        paginated_rows = rows
+
+    return {
+        'isConsolidated': is_consolidated,
+        'warehousesIncluded': warehouses_to_list,
+        'totalCount': total_count,
+        'grandTotalUnits': grand_total_units,
+        'page': eff_page,
+        'pageSize': eff_size,
+        'totalPages': total_pages,
+        'results': paginated_rows,
+    }

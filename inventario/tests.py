@@ -19,6 +19,7 @@ from .models import (
     Reserva,
     Salida,
     Traslado,
+    Warehouse,
 )
 from .services import (
     _build_pg_documents_search_sql,
@@ -1783,6 +1784,169 @@ class DocumentosCreadosProductOrSerialSearchTests(TestCase):
         self.assertIn("AND d.doc_kind = %s", sql)
         # Verificar escape literal de comodines _ y % en el patrón ILIKE
         self.assertTrue(any(isinstance(p, str) and r"%sn\_2026\%01%" in p.lower() for p in params))
+
+
+class StockModuleTotalColumnTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.admin_client = Client()
+        AppUser.objects.create(
+            id="admin@inventario.com",
+            data={
+                "email": "admin@inventario.com",
+                "username": "ADMIN",
+                "password": "StrongPassword2026!",
+                "name": "Admin",
+                "role": "Administrador",
+                "perms": [],
+            },
+        )
+        login_res = self.admin_client.post(
+            "/api/auth/login",
+            data=json.dumps({"email": "admin@inventario.com", "password": "StrongPassword2026!"}),
+            content_type="application/json",
+        )
+        self.assertEqual(login_res.status_code, 200)
+
+        for wh in ("Bodega 1", "Bodega 2", "Bodega 3"):
+            Warehouse.objects.create(id=wh, data=wh)
+
+        Product.objects.create(
+            id="TM-001",
+            data={"sku": "TM-001", "name": "Adaptador Universal", "category": "T&M", "barcode": "7701"},
+        )
+        Product.objects.create(
+            id="ME-001",
+            data={"sku": "ME-001", "name": "Scooter Urbano", "category": "ME", "barcode": ""},
+        )
+        Product.objects.create(
+            id="ACC-001",
+            data={"sku": "ACC-001", "name": "Cargador Rápido 48V", "category": "Accesorios ME", "barcode": "7702"},
+        )
+
+        # Distribución de stock:
+        # TM-001 -> Bodega 1: 100, Bodega 2: 40, Bodega 3: 10 (Total global = 150)
+        # ME-001 -> Bodega 1: 1 (SN-1), Bodega 2: 2 (SN-2, SN-3), Bodega 3: 0 (Total global = 3)
+        # ACC-001 -> Bodega 1: 5, Bodega 2: 60, Bodega 3: 20 (Total global = 85)
+        Ingreso.objects.create(
+            id="ING-STK-1",
+            data={
+                "id": "ING-STK-1",
+                "date": "2026-12-01",
+                "warehouse": "Bodega 1",
+                "condition": "Nuevo",
+                "items": [
+                    {"sku": "TM-001", "category": "T&M", "qty": 100, "serials": []},
+                    {"sku": "ME-001", "category": "ME", "qty": 1, "serials": ["SN-1"]},
+                    {"sku": "ACC-001", "category": "Accesorios ME", "qty": 5, "serials": []},
+                ],
+            },
+        )
+        Ingreso.objects.create(
+            id="ING-STK-2",
+            data={
+                "id": "ING-STK-2",
+                "date": "2026-12-02",
+                "warehouse": "Bodega 2",
+                "condition": "Nuevo",
+                "items": [
+                    {"sku": "TM-001", "category": "T&M", "qty": 40, "serials": []},
+                    {"sku": "ME-001", "category": "ME", "qty": 2, "serials": ["SN-2", "SN-3"]},
+                    {"sku": "ACC-001", "category": "Accesorios ME", "qty": 60, "serials": []},
+                ],
+            },
+        )
+        Ingreso.objects.create(
+            id="ING-STK-3",
+            data={
+                "id": "ING-STK-3",
+                "date": "2026-12-03",
+                "warehouse": "Bodega 3",
+                "condition": "Nuevo",
+                "items": [
+                    {"sku": "TM-001", "category": "T&M", "qty": 10, "serials": []},
+                    {"sku": "ACC-001", "category": "Accesorios ME", "qty": 20, "serials": []},
+                ],
+            },
+        )
+
+    def test_stock_total_without_warehouse_filter_sums_all_warehouses_and_keeps_breakdown(self):
+        res = self.admin_client.get("/api/stock/summary")
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertTrue(body["isConsolidated"])
+        self.assertEqual(body["totalCount"], 3)
+        self.assertEqual(body["grandTotalUnits"], 150 + 3 + 85)
+
+        by_sku = {r["sku"]: r for r in body["results"]}
+        self.assertEqual(by_sku["TM-001"]["bodega"], "GLOBAL")
+        self.assertEqual(by_sku["TM-001"]["total"], 150)
+        self.assertEqual(
+            by_sku["TM-001"]["stock_fisico"],
+            [
+                {"warehouse": "Bodega 1", "qty": 100},
+                {"warehouse": "Bodega 2", "qty": 40},
+                {"warehouse": "Bodega 3", "qty": 10},
+            ],
+        )
+
+        self.assertEqual(by_sku["ME-001"]["total"], 3)
+        self.assertEqual(
+            by_sku["ME-001"]["stock_fisico"],
+            [
+                {"warehouse": "Bodega 1", "qty": 1, "serials": ["SN-1"]},
+                {"warehouse": "Bodega 2", "qty": 2, "serials": ["SN-2", "SN-3"]},
+                {"warehouse": "Bodega 3", "qty": 0, "serials": []},
+            ],
+        )
+
+    def test_stock_total_with_multiple_and_single_warehouse_filters(self):
+        # 1. Varias bodegas seleccionadas (Bodega 1 y Bodega 3) -> excluye Bodega 2
+        res_multi = self.admin_client.get("/api/stock/summary", {"warehouses": "Bodega 1,Bodega 3"})
+        self.assertEqual(res_multi.status_code, 200)
+        by_sku_multi = {r["sku"]: r for r in res_multi.json()["results"]}
+
+        self.assertEqual(by_sku_multi["TM-001"]["bodega"], "Bodega 1, Bodega 3")
+        self.assertEqual(by_sku_multi["TM-001"]["total"], 110)  # 100 + 10
+        self.assertEqual(
+            by_sku_multi["TM-001"]["stock_fisico"],
+            [{"warehouse": "Bodega 1", "qty": 100}, {"warehouse": "Bodega 3", "qty": 10}],
+        )
+        self.assertEqual(by_sku_multi["ACC-001"]["total"], 25)  # 5 + 20
+
+        # 2. Una única bodega seleccionada (Bodega 2) -> muestra únicamente el total de Bodega 2
+        res_single = self.admin_client.get("/api/stock/summary", {"warehouses": "Bodega 2"})
+        self.assertEqual(res_single.status_code, 200)
+        by_sku_single = {r["sku"]: r for r in res_single.json()["results"]}
+
+        self.assertEqual(by_sku_single["TM-001"]["bodega"], "Bodega 2")
+        self.assertEqual(by_sku_single["TM-001"]["total"], 40)
+        self.assertEqual(by_sku_single["TM-001"]["stock_fisico"], [{"warehouse": "Bodega 2", "qty": 40}])
+        self.assertEqual(by_sku_single["ACC-001"]["total"], 60)
+
+    def test_stock_sorting_by_filtered_total_and_pagination_consistency(self):
+        # En Bodega 2: ACC-001 tiene 60, TM-001 tiene 40, ME-001 tiene 2
+        # (distinto al orden global donde TM-001=150 > ACC-001=85 > ME-001=3).
+        # Ordenar por total DESC con filtro Bodega 2 debe respetar el Total filtrado y paginar sin inconsistencias.
+        p1 = self.admin_client.get(
+            "/api/stock/summary",
+            {"warehouses": "Bodega 2", "sortBy": "total", "sortOrder": "desc", "page": 1, "pageSize": 2},
+        )
+        self.assertEqual(p1.status_code, 200)
+        d1 = p1.json()
+        self.assertEqual(d1["totalCount"], 3)
+        self.assertEqual(d1["totalPages"], 2)
+        self.assertEqual(d1["grandTotalUnits"], 60 + 40 + 2)
+        self.assertEqual([(r["sku"], r["total"]) for r in d1["results"]], [("ACC-001", 60), ("TM-001", 40)])
+
+        p2 = self.admin_client.get(
+            "/api/stock/summary",
+            {"warehouses": "Bodega 2", "sortBy": "total", "sortOrder": "desc", "page": 2, "pageSize": 2},
+        )
+        self.assertEqual(p2.status_code, 200)
+        d2 = p2.json()
+        self.assertEqual([(r["sku"], r["total"]) for r in d2["results"]], [("ME-001", 2)])
+
 
 
 

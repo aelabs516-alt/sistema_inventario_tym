@@ -4342,7 +4342,66 @@ function renderSavedSimulationsList() {
 // ==========================================================================
 // MÓDULO STOCK BÁSICO
 // ==========================================================================
-let activeStockBasicFilters = { categories: [], warehouses: [], products: [] };
+let activeStockBasicFilters = { categories: [], warehouses: [], products: [], productName: "" };
+let stockBasicSortCol = "producto";
+let stockBasicSortOrder = "asc";
+
+function syncStockBasicSortIcons() {
+  ["producto", "categoria", "total"].forEach(col => {
+    const iconEl = document.getElementById(`sort-icon-stock-basic-${col}`);
+    if (!iconEl) return;
+    if (col === stockBasicSortCol) {
+      iconEl.textContent = stockBasicSortOrder === "asc" ? "▲" : "▼";
+    } else {
+      iconEl.textContent = "";
+    }
+  });
+}
+
+window.toggleStockBasicSort = function(col) {
+  if (!["producto", "categoria", "total"].includes(col)) return;
+  if (stockBasicSortCol === col) {
+    stockBasicSortOrder = stockBasicSortOrder === "asc" ? "desc" : "asc";
+  } else {
+    stockBasicSortCol = col;
+    stockBasicSortOrder = col === "total" ? "desc" : "asc";
+  }
+  syncStockBasicSortIcons();
+  renderStockBasicTable();
+};
+
+function computeStockBasicRowData(p, stockData, isConsolidated, warehousesToList, baseWarehouses) {
+  const cleanSku = String((p && p.sku) || "").trim();
+  const skuStockMap = stockData[cleanSku] || {};
+
+  let includedWarehouses;
+  if (isConsolidated) {
+    const extraWarehouses = Object.keys(skuStockMap)
+      .map(w => String(w || "").trim())
+      .filter(w => w && !baseWarehouses.includes(w) && (Number(skuStockMap[w]) || 0) !== 0);
+    includedWarehouses = [...baseWarehouses, ...extraWarehouses];
+  } else {
+    includedWarehouses = warehousesToList;
+  }
+
+  let totalStock = 0;
+  const breakdown = includedWarehouses.map(w => {
+    const cleanWh = String(w || "").trim();
+    const qty = Number(skuStockMap[cleanWh]) || 0;
+    totalStock += qty;
+    const serials = (p && p.category === "ME") ? getAvailableSerials(cleanSku, cleanWh) : [];
+    return { warehouse: cleanWh, qty, serials };
+  });
+
+  return {
+    product: p,
+    sku: cleanSku,
+    isConsolidated,
+    bodegaLabel: isConsolidated ? "GLOBAL" : includedWarehouses.join(", "),
+    totalStock,
+    breakdown
+  };
+}
 
 function updateStockBasicProductOptions() {
   const catSelect = document.getElementById("stock-basic-filter-categories");
@@ -4378,95 +4437,131 @@ function initStockBasicFilters() {
   }
 
   updateStockBasicProductOptions();
+  syncStockBasicSortIcons();
   if (typeof syncAllCustomMultiSelects === "function") syncAllCustomMultiSelects();
 }
 
 function renderStockBasicTable() {
   const tbody = document.querySelector("#table-stock-basic tbody");
+  if (!tbody) return;
   tbody.innerHTML = "";
 
   const stockData = getInventoryStock();
 
-  let productsToDisplay = [...State.products].sort((a, b) => a.name.localeCompare(b.name, 'es', { sensitivity: 'base' }));
+  let productsToDisplay = [...(State.products || [])];
   if (activeStockBasicFilters.products.length > 0) {
-    productsToDisplay = productsToDisplay.filter(p => activeStockBasicFilters.products.includes(p.sku));
+    productsToDisplay = productsToDisplay.filter(p => p && activeStockBasicFilters.products.includes(p.sku));
   }
   if (activeStockBasicFilters.categories.length > 0) {
-    productsToDisplay = productsToDisplay.filter(p => activeStockBasicFilters.categories.includes(p.category));
+    productsToDisplay = productsToDisplay.filter(p => p && activeStockBasicFilters.categories.includes(p.category));
   }
   if (activeStockBasicFilters.productName) {
     const searchName = activeStockBasicFilters.productName;
     const norm = str => str ? str.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase() : "";
-    productsToDisplay = productsToDisplay.filter(p => norm(p.name).includes(searchName) || norm(p.sku).includes(searchName));
+    productsToDisplay = productsToDisplay.filter(p => p && (norm(p.name).includes(searchName) || norm(p.sku).includes(searchName)));
   }
 
-  const isConsolidated = activeStockBasicFilters.warehouses.length === 0;
-  let warehousesToList = State.warehouses;
-  if (!isConsolidated) {
-    warehousesToList = warehousesToList.filter(w => activeStockBasicFilters.warehouses.includes(w));
-  }
+  const baseWarehouses = Array.from(
+    new Set((State.warehouses || []).map(w => String(w || "").trim()).filter(Boolean))
+  );
+  const selectedWarehousesNorm = new Set(
+    (activeStockBasicFilters.warehouses || []).map(w => String(w || "").trim()).filter(Boolean)
+  );
+  const isConsolidated = selectedWarehousesNorm.size === 0;
+  const warehousesToList = isConsolidated
+    ? baseWarehouses
+    : baseWarehouses.filter(w => selectedWarehousesNorm.has(w));
 
   const viewModeLabel = document.getElementById("stock-basic-view-mode-label");
-  if (isConsolidated) {
-    viewModeLabel.textContent = "Vista Consolidada";
-    viewModeLabel.className = "badge badge-success font-sm";
-  } else {
-    viewModeLabel.textContent = `Filtrado por: ${activeStockBasicFilters.warehouses.join(", ")}`;
-    viewModeLabel.className = "badge badge-primary font-sm";
+  if (viewModeLabel) {
+    if (isConsolidated) {
+      viewModeLabel.textContent = "Vista Consolidada";
+      viewModeLabel.className = "badge badge-success font-sm";
+    } else {
+      viewModeLabel.textContent = `Filtrado por: ${warehousesToList.join(", ")}`;
+      viewModeLabel.className = "badge badge-primary font-sm";
+    }
+  }
+
+  const computedRows = productsToDisplay.map(p =>
+    computeStockBasicRowData(p, stockData, isConsolidated, warehousesToList, baseWarehouses)
+  );
+
+  computedRows.sort((a, b) => {
+    let cmp = 0;
+    if (stockBasicSortCol === "total") {
+      cmp = a.totalStock - b.totalStock;
+    } else if (stockBasicSortCol === "categoria") {
+      cmp = String(a.product.category || "").localeCompare(String(b.product.category || ""), "es", { sensitivity: "base" });
+    } else {
+      cmp = String(a.product.name || "").localeCompare(String(b.product.name || ""), "es", { sensitivity: "base" });
+    }
+    if (cmp !== 0) {
+      return stockBasicSortOrder === "asc" ? cmp : -cmp;
+    }
+    return String(a.product.name || "").localeCompare(String(b.product.name || ""), "es", { sensitivity: "base" });
+  });
+
+  if (computedRows.length === 0) {
+    const emptyTr = document.createElement("tr");
+    emptyTr.innerHTML = `<td colspan="6" class="text-center text-muted" style="padding: 24px;">No se encontraron productos que coincidan con los filtros seleccionados.</td>`;
+    tbody.appendChild(emptyTr);
+    return;
   }
 
   const frag = document.createDocumentFragment();
 
-  productsToDisplay.forEach(p => {
-    const consolidatedWarehouses = isConsolidated
-      ? Array.from(new Set([...State.warehouses, ...Object.keys(stockData[p.sku] || {})]))
-      : warehousesToList;
+  computedRows.forEach(row => {
+    const p = row.product;
 
-    let serialsTitle = "";
+    let totalSerialsTitle = "";
     if (p.category === "ME") {
-      let serialsList = [];
-      consolidatedWarehouses.forEach(w => {
-        const avail = getAvailableSerials(p.sku, w);
-        if (avail.length > 0) {
-          if (isConsolidated && consolidatedWarehouses.length > 1) {
-             serialsList.push(`[${w}] ` + avail.join(", "));
+      const serialsLines = [];
+      row.breakdown.forEach(b => {
+        if (b.serials.length > 0) {
+          if (row.breakdown.length > 1) {
+            serialsLines.push(`[${b.warehouse}] ${b.serials.join(", ")}`);
           } else {
-             serialsList.push(avail.join(", "));
+            serialsLines.push(b.serials.join(", "));
           }
         }
       });
-      if (serialsList.length > 0) {
-        serialsTitle = ` title="Seriales:\n${serialsList.join('\n')}" style="cursor: help;"`;
+      if (serialsLines.length > 0) {
+        totalSerialsTitle = ` title="Seriales:\n${escapeHtmlAttrValue(serialsLines.join("\n"))}" style="cursor: help;"`;
       } else {
-        serialsTitle = ` title="Sin seriales disponibles" style="cursor: help;"`;
+        totalSerialsTitle = ` title="Sin seriales disponibles" style="cursor: help;"`;
       }
     }
 
-    let htmlStock = "";
-    if (isConsolidated) {
-      const totalStock = consolidatedWarehouses.reduce((sum, w) => sum + (stockData[p.sku]?.[w] || 0), 0);
-      htmlStock = `<span class="badge ${totalStock > 0 ? 'badge-primary' : 'badge-danger'} font-md" ${serialsTitle}>${totalStock}</span>`;
+    const formattedTotal = row.totalStock.toLocaleString("es-CO");
+    const htmlTotal = `<span class="badge ${row.totalStock > 0 ? 'badge-primary' : 'badge-danger'} font-md stock-basic-total-badge"${totalSerialsTitle}>${formattedTotal}</span>`;
+
+    let htmlStockBreakdown = "";
+    if (row.breakdown.length === 0) {
+      htmlStockBreakdown = `<span class="text-muted font-sm">0</span>`;
     } else {
-      let lines = [];
-      warehousesToList.forEach(w => {
-        const whStock = (stockData[p.sku] && stockData[p.sku][w]) ? stockData[p.sku][w] : 0;
+      const lines = row.breakdown.map(b => {
         let wSerials = "";
         if (p.category === "ME") {
-           const avail = getAvailableSerials(p.sku, w);
-           wSerials = avail.length > 0 ? ` title="Seriales: ${avail.join(', ')}" style="cursor: help;"` : ` title="Sin seriales disponibles" style="cursor: help;"`;
+          const tip = b.serials.length > 0
+            ? `Seriales: ${escapeHtmlAttrValue(b.serials.join(", "))}`
+            : "Sin seriales disponibles";
+          wSerials = ` title="${tip}" style="cursor: help;"`;
         }
-        lines.push(`${w}: <strong class="${whStock > 0 ? 'text-teal' : 'text-danger'}" ${wSerials}>${whStock}</strong>`);
+        const qtyClass = b.qty > 0 ? "stock-basic-wh-qty-pos" : "stock-basic-wh-qty-zero";
+        return `<div class="stock-basic-breakdown-row"><span class="stock-basic-wh-name">${b.warehouse}:</span> <strong class="${qtyClass}"${wSerials}>${b.qty.toLocaleString("es-CO")}</strong></div>`;
       });
-      htmlStock = lines.join("<br>");
+      htmlStockBreakdown = `<div class="stock-basic-breakdown-list">${lines.join("")}</div>`;
     }
 
     const tr = document.createElement("tr");
     tr.innerHTML = `
-      <td>${hasRenderablePhoto(p.photo) ? `<img src="${p.photo}" loading="lazy" decoding="async" class="stock-item-img" style="width:40px; height:40px; object-fit:cover; border-radius:4px;" alt="${p.name}">` : '<div style="width:40px; height:40px; background:#f1f5f9; border-radius:4px; display:flex; align-items:center; justify-content:center; color:#94a3b8;"><i data-lucide="image" style="width:20px; height:20px;"></i></div>'}</td>
+      <td>${hasRenderablePhoto(p.photo) ? `<img src="${p.photo}" loading="lazy" decoding="async" class="stock-item-img" style="width:40px; height:40px; object-fit:cover; border-radius:4px;" alt="${escapeHtmlAttrValue(p.name)}">` : '<div style="width:40px; height:40px; background:#f1f5f9; border-radius:4px; display:flex; align-items:center; justify-content:center; color:#94a3b8;"><i data-lucide="image" style="width:20px; height:20px;"></i></div>'}</td>
       <td class="font-bold">${p.name}<br><small class="text-slate-500">${p.sku}</small></td>
       <td><span class="badge badge-secondary">${p.category}</span></td>
-      <td>${isConsolidated ? "GLOBAL" : warehousesToList.join(", ")}</td>
-      <td>${htmlStock}</td>
+      <td>${row.bodegaLabel}</td>
+      <td class="stock-basic-total-cell">${htmlTotal}</td>
+      <td>${htmlStockBreakdown}</td>
     `;
     frag.appendChild(tr);
   });
@@ -4510,13 +4605,17 @@ if (btnApplyStockBasic) {
 const btnClearStockBasic = document.getElementById("btn-clear-stock-basic-filters");
 if (btnClearStockBasic) {
   btnClearStockBasic.addEventListener("click", () => {
-    document.getElementById("stock-basic-filter-categories").selectedIndex = -1;
-    document.getElementById("stock-basic-filter-warehouses").selectedIndex = -1;
+    ["stock-basic-filter-categories", "stock-basic-filter-warehouses", "stock-basic-filter-products"].forEach(selId => {
+      const selEl = document.getElementById(selId);
+      if (selEl) {
+        Array.from(selEl.options).forEach(opt => { opt.selected = false; });
+        selEl.selectedIndex = -1;
+      }
+    });
     updateStockBasicProductOptions();
-    document.getElementById("stock-basic-filter-products").selectedIndex = -1;
     const nameInput = document.getElementById("stock-basic-filter-product-name");
     if (nameInput) nameInput.value = "";
-    activeStockBasicFilters = { categories: [], warehouses: [], products: [] };
+    activeStockBasicFilters = { categories: [], warehouses: [], products: [], productName: "" };
     if (typeof syncAllCustomMultiSelects === "function") syncAllCustomMultiSelects();
     renderStockBasicTable();
   });

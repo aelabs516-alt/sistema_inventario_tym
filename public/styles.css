@@ -1049,9 +1049,15 @@ body.dark-mode .table-hover tbody tr:hover {
   text-transform: uppercase;
 }
 
-.badge-teal {
+.badge-teal,
+.badge-primary {
   background-color: var(--primary-light);
   color: var(--primary);
+}
+
+body.dark-mode .badge-primary {
+  background-color: rgba(1, 140, 140, 0.25);
+  color: #5eead4;
 }
 
 .badge-success {
@@ -2736,7 +2742,8 @@ body.dark-mode input[type="file"]::file-selector-button:hover {
 
 #table-facturacion-items,
 #table-vf-items,
-#table-info-productos {
+#table-info-productos,
+#table-stock-basic {
   min-width: 640px;
 }
 
@@ -2756,12 +2763,68 @@ body.dark-mode input[type="file"]::file-selector-button:hover {
 }
 
 #table-products-list,
-#table-stock-basic,
 #table-entry-items,
 #table-transfer-items,
 #table-backups-log,
 #modal-edit-ingreso-list .table {
   min-width: 480px;
+}
+
+/* Columnas Total y Stock Físico desglosado en módulo Stock */
+#table-stock-basic th,
+#table-stock-basic td {
+  vertical-align: middle;
+}
+
+.stock-basic-total-cell {
+  text-align: center;
+  white-space: nowrap;
+}
+
+.stock-basic-total-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  padding: 5px 10px;
+  font-size: 0.85rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  border-radius: var(--radius-sm);
+}
+
+.stock-basic-breakdown-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.82rem;
+  line-height: 1.35;
+}
+
+.stock-basic-breakdown-row {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.stock-basic-wh-name {
+  color: var(--text-muted);
+}
+
+.stock-basic-wh-qty-pos {
+  color: var(--primary);
+  font-weight: 700;
+}
+
+body.dark-mode .stock-basic-wh-qty-pos {
+  color: #5eead4;
+}
+
+.stock-basic-wh-qty-zero {
+  color: var(--danger);
+  font-weight: 700;
 }
 
 @media (max-width: 640px) {
