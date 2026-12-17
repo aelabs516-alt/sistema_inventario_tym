@@ -9,6 +9,7 @@ y Salidas de Inventario:
 4. Aislamiento total por petición y usuario autenticado (sin estado compartido en memoria).
 """
 
+import datetime
 import hashlib
 import json
 import random
@@ -375,20 +376,109 @@ def _extract_doc_numeric_order(doc_id: Any) -> int:
     return int(m.group(1)) if m else 0
 
 
+def _normalize_inventory_date(raw_date: Any) -> str:
+    """
+    Normaliza fechas de documentos de inventario a formato canónico ISO YYYY-MM-DD,
+    soportando YYYY-MM-DD, YYYY/MM/DD, DD/MM/YYYY, DD-MM-YYYY y seriales numéricos de Excel.
+    """
+    if raw_date is None or isinstance(raw_date, bool):
+        return ''
+    if isinstance(raw_date, (int, float)):
+        num = int(raw_date)
+        if 20000 <= num <= 90000:
+            return (datetime.date(1899, 12, 30) + datetime.timedelta(days=num)).isoformat()
+    text = str(raw_date).strip()
+    if not text:
+        return ''
+    head = re.split(r'[T\s]', text, maxsplit=1)[0].strip()
+    if re.fullmatch(r'\d{5}', head):
+        num = int(head)
+        if 20000 <= num <= 90000:
+            return (datetime.date(1899, 12, 30) + datetime.timedelta(days=num)).isoformat()
+    m_ymd = re.fullmatch(r'(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})', head)
+    if m_ymd:
+        y, mo, d = int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{y:04d}-{mo:02d}-{d:02d}"
+    m_dmy = re.fullmatch(r'(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})', head)
+    if m_dmy:
+        p1, p2, y = int(m_dmy.group(1)), int(m_dmy.group(2)), int(m_dmy.group(3))
+        if 1 <= p2 <= 12 and 1 <= p1 <= 31:
+            return f"{y:04d}-{p2:02d}-{p1:02d}"
+        if 1 <= p1 <= 12 and 1 <= p2 <= 31:
+            return f"{y:04d}-{p1:02d}-{p2:02d}"
+    return head[:10]
+
+
+def _normalize_created_at_sort_key(raw_created: Any, fallback_dt: Any = None) -> str:
+    """
+    Convierte marcas de tiempo ISO (con 'Z' u offsets como +00:00 / -05:00) a una cadena
+    UTC de ancho fijo YYYY-MM-DDTHH:MM:SS.ffffffZ para ordenamiento cronológico exacto.
+    """
+    candidate = str(raw_created or '').strip()
+    if not candidate and fallback_dt is not None and hasattr(fallback_dt, 'isoformat'):
+        candidate = fallback_dt.isoformat()
+    if not candidate:
+        return ''
+    iso_norm = candidate[:-1] + '+00:00' if candidate.endswith(('Z', 'z')) else candidate
+    try:
+        dt = datetime.datetime.fromisoformat(iso_norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        else:
+            dt = dt.astimezone(datetime.timezone.utc)
+        return dt.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+    except ValueError:
+        return candidate
+
+
+def _extract_item_clean_serials(item: Dict[str, Any], deduplicate: bool = True) -> List[str]:
+    """
+    Extrae seriales limpios de un ítem soportando tanto listas JSON estándar como
+    cadenas separadas por coma/salto de línea o el campo singular legado `serial`.
+    """
+    if not isinstance(item, dict):
+        return []
+    raw_serials = item.get('serials')
+    extracted: List[str] = []
+    if isinstance(raw_serials, (list, tuple, set)):
+        for s in raw_serials:
+            sc = str(s or '').strip()
+            if sc:
+                extracted.append(sc)
+    elif isinstance(raw_serials, str) and raw_serials.strip():
+        for part in re.split(r'[\n,;]+', raw_serials):
+            sc = part.strip()
+            if sc:
+                extracted.append(sc)
+
+    raw_single = item.get('serial')
+    if raw_single is not None and str(raw_single).strip():
+        sc_single = str(raw_single).strip()
+        if not extracted or sc_single.upper() not in {x.upper() for x in extracted}:
+            extracted.append(sc_single)
+
+    if not deduplicate:
+        return extracted
+
+    out: List[str] = []
+    seen_upper: Set[str] = set()
+    for sc in extracted:
+        su = sc.upper()
+        if su not in seen_upper:
+            seen_upper.add(su)
+            out.append(sc)
+    return out
+
+
 def _inventory_event_sort_key(
     doc_id: str,
     data: Dict[str, Any],
     created_at: Any,
     kind_priority: int,
 ) -> Tuple[str, str, int, int, str]:
-    date_str = str(data.get('date') or '').strip()[:10]
-    raw_created = data.get('createdAt')
-    if raw_created:
-        created_iso = str(raw_created).strip()
-    elif created_at is not None and hasattr(created_at, 'isoformat'):
-        created_iso = created_at.isoformat()
-    else:
-        created_iso = ''
+    date_str = _normalize_inventory_date(data.get('date'))
+    created_iso = _normalize_created_at_sort_key(data.get('createdAt'), fallback_dt=created_at)
     return (date_str, created_iso, kind_priority, _extract_doc_numeric_order(doc_id), str(doc_id or ''))
 
 
@@ -403,8 +493,25 @@ def _load_products_catalog_by_sku(target_skus: Optional[Set[str]] = None) -> Dic
         if not rec_sku:
             continue
         if upper_targets is None or rec_sku in upper_targets:
-            catalog[rec_sku] = d
+            entry = dict(d)
+            if not str(entry.get('sku') or '').strip():
+                entry['sku'] = str(pid or rec_sku).strip()
+            catalog[rec_sku] = entry
     return catalog
+
+
+def _load_canonical_warehouses_map() -> Dict[str, str]:
+    wh_map: Dict[str, str] = {}
+    for w_id, w_data in Warehouse.objects.only('id', 'data').values_list('id', 'data'):
+        if isinstance(w_data, str) and w_data.strip():
+            wh_name = w_data.strip()
+        elif isinstance(w_data, dict) and str(w_data.get('name') or '').strip():
+            wh_name = str(w_data.get('name')).strip()
+        else:
+            wh_name = str(w_id or '').strip()
+        if wh_name and wh_name.lower() not in wh_map:
+            wh_map[wh_name.lower()] = wh_name
+    return wh_map
 
 
 def _compute_live_stock_and_serials(
@@ -415,19 +522,61 @@ def _compute_live_stock_and_serials(
 ) -> Tuple[Dict[str, Dict[str, int]], Dict[str, Dict[str, Set[str]]]]:
     """
     Calcula en tiempo real desde la BD el stock neto y seriales disponibles por (sku, bodega)
-    mediante reproducción cronológica determinística (Ingresos sanos -> Traslados -> Salidas).
+    mediante contabilidad por libro mayor de seriales y reproducción cronológica determinística:
     - Excluye ingresos con condición 'Dañado' tanto del stock como de los seriales vendibles.
-    - Normaliza espacios en SKU, bodega y seriales.
+    - Normaliza SKU, bodega, fechas (ISO/DD-MM-YYYY/Excel) y seriales de forma insensible a mayúsculas.
+    - Registra débitos y créditos firmados por (sku, bodega, serial) para garantizar que toda Salida
+      o Traslado descuente siempre el serial y artículo de la bodega de origen sin duplicarlo jamás
+      en dos bodegas, incluso ante desfases de reloj cliente/servidor o movimientos con fecha retroactiva.
     - Para productos categoría ME, sincroniza el stock vendible con el conteo real de seriales
-      disponibles en cada bodega para evitar cualquier desfase con el módulo de Ventas.
+      disponibles en cada bodega.
     """
     normalized_targets = (
         {str(s).strip() for s in target_skus if str(s or '').strip()}
         if target_skus is not None
         else None
     )
-    stock: Dict[str, Dict[str, int]] = {sku: {} for sku in (normalized_targets or set())}
-    serials: Dict[str, Dict[str, Set[str]]] = {sku: {} for sku in (normalized_targets or set())}
+    normalized_targets_upper = (
+        {s.upper() for s in normalized_targets}
+        if normalized_targets is not None
+        else None
+    )
+
+    catalog = catalog_by_sku if catalog_by_sku is not None else _load_products_catalog_by_sku(normalized_targets)
+    canonical_sku_by_upper: Dict[str, str] = {}
+    if normalized_targets:
+        for t_sku in normalized_targets:
+            canonical_sku_by_upper[t_sku.upper()] = t_sku
+    for u_sku, pdata in catalog.items():
+        c_sku = str(pdata.get('sku') or u_sku).strip()
+        if c_sku and u_sku not in canonical_sku_by_upper:
+            canonical_sku_by_upper[u_sku] = c_sku
+
+    canonical_wh_by_lower = _load_canonical_warehouses_map()
+
+    def resolve_sku(raw_sku: Any) -> str:
+        clean = str(raw_sku or '').strip()
+        if not clean:
+            return ''
+        u = clean.upper()
+        if u not in canonical_sku_by_upper:
+            canonical_sku_by_upper[u] = clean
+        return canonical_sku_by_upper[u]
+
+    def resolve_wh(raw_wh: Any) -> str:
+        clean = str(raw_wh or '').strip()
+        if not clean:
+            return ''
+        low = clean.lower()
+        if low not in canonical_wh_by_lower:
+            canonical_wh_by_lower[low] = clean
+        return canonical_wh_by_lower[low]
+
+    initial_skus = {resolve_sku(s) for s in (normalized_targets or set()) if resolve_sku(s)}
+    stock: Dict[str, Dict[str, int]] = {sku: {} for sku in initial_skus}
+    serials: Dict[str, Dict[str, Set[str]]] = {sku: {} for sku in initial_skus}
+    serial_balances: Dict[str, Dict[str, Dict[str, int]]] = {sku: {} for sku in initial_skus}
+    serial_display: Dict[str, Dict[str, str]] = {sku: {} for sku in initial_skus}
 
     def ensure_bucket(sku: str, wh: str):
         if sku not in stock:
@@ -438,6 +587,12 @@ def _compute_live_stock_and_serials(
             serials[sku] = {}
         if wh not in serials[sku]:
             serials[sku][wh] = set()
+        if sku not in serial_balances:
+            serial_balances[sku] = {}
+        if wh not in serial_balances[sku]:
+            serial_balances[sku][wh] = {}
+        if sku not in serial_display:
+            serial_display[sku] = {}
 
     excl_kind = exclude_doc[0] if exclude_doc else None
     excl_id = str(exclude_doc[1]) if exclude_doc else None
@@ -467,74 +622,85 @@ def _compute_live_stock_and_serials(
 
     events.sort(key=lambda entry: entry[0])
 
-    seen_skus: Set[str] = set(normalized_targets or set())
+    seen_skus: Set[str] = set(initial_skus)
 
     for _, kind, d in events:
         if kind == 'ingresos':
-            wh = str(d.get('warehouse') or '').strip()
+            wh = resolve_wh(d.get('warehouse'))
             if not wh or _is_damaged_condition(d.get('condition')):
                 continue
             for item in (d.get('items') or []):
                 if not isinstance(item, dict):
                     continue
-                sku = str(item.get('sku') or '').strip()
-                if not sku or (normalized_targets is not None and sku not in normalized_targets):
+                raw_sku = str(item.get('sku') or '').strip()
+                if not raw_sku or (normalized_targets_upper is not None and raw_sku.upper() not in normalized_targets_upper):
                     continue
+                sku = resolve_sku(raw_sku)
                 seen_skus.add(sku)
                 ensure_bucket(sku, wh)
                 stock[sku][wh] += int(item.get('qty') or 0)
-                for s in (item.get('serials') or []):
-                    s_clean = str(s or '').strip()
-                    if s_clean:
-                        serials[sku][wh].add(s_clean)
+                for s_clean in _extract_item_clean_serials(item, deduplicate=True):
+                    s_key = s_clean.upper()
+                    serial_display[sku][s_key] = s_clean
+                    global_bal = sum(w_map.get(s_key, 0) for w_map in serial_balances[sku].values())
+                    if global_bal < 1:
+                        serial_balances[sku][wh][s_key] = serial_balances[sku][wh].get(s_key, 0) + 1
 
         elif kind == 'traslados':
-            orig = str(d.get('originWarehouse') or '').strip()
-            dest = str(d.get('destWarehouse') or '').strip()
+            orig = resolve_wh(d.get('originWarehouse'))
+            dest = resolve_wh(d.get('destWarehouse'))
             for item in (d.get('items') or []):
                 if not isinstance(item, dict):
                     continue
-                sku = str(item.get('sku') or '').strip()
-                if not sku or (normalized_targets is not None and sku not in normalized_targets):
+                raw_sku = str(item.get('sku') or '').strip()
+                if not raw_sku or (normalized_targets_upper is not None and raw_sku.upper() not in normalized_targets_upper):
                     continue
+                sku = resolve_sku(raw_sku)
                 seen_skus.add(sku)
                 qty = int(item.get('qty') or 0)
+                item_serials = _extract_item_clean_serials(item, deduplicate=True)
                 if orig:
                     ensure_bucket(sku, orig)
                     stock[sku][orig] -= qty
-                    for s in (item.get('serials') or []):
-                        s_clean = str(s or '').strip()
-                        if s_clean:
-                            serials[sku][orig].discard(s_clean)
+                    for s_clean in item_serials:
+                        s_key = s_clean.upper()
+                        serial_display[sku].setdefault(s_key, s_clean)
+                        serial_balances[sku][orig][s_key] = serial_balances[sku][orig].get(s_key, 0) - 1
                 if dest:
                     ensure_bucket(sku, dest)
                     stock[sku][dest] += qty
-                    for s in (item.get('serials') or []):
-                        s_clean = str(s or '').strip()
-                        if s_clean:
-                            serials[sku][dest].add(s_clean)
+                    for s_clean in item_serials:
+                        s_key = s_clean.upper()
+                        serial_display[sku][s_key] = s_clean
+                        serial_balances[sku][dest][s_key] = serial_balances[sku][dest].get(s_key, 0) + 1
 
         elif kind == 'salidas':
-            doc_wh = str(d.get('warehouse') or '').strip()
+            doc_wh = resolve_wh(d.get('warehouse'))
             for item in (d.get('items') or []):
                 if not isinstance(item, dict):
                     continue
-                sku = str(item.get('sku') or '').strip()
-                if not sku or (normalized_targets is not None and sku not in normalized_targets):
+                raw_sku = str(item.get('sku') or '').strip()
+                if not raw_sku or (normalized_targets_upper is not None and raw_sku.upper() not in normalized_targets_upper):
                     continue
-                wh = str(doc_wh or item.get('warehouse') or '').strip()
+                wh = resolve_wh(item.get('warehouse') or doc_wh)
                 if not wh:
                     continue
+                sku = resolve_sku(raw_sku)
                 seen_skus.add(sku)
                 ensure_bucket(sku, wh)
                 stock[sku][wh] -= int(item.get('qty') or 0)
-                for s in (item.get('serials') or []):
-                    s_clean = str(s or '').strip()
-                    if s_clean:
-                        serials[sku][wh].discard(s_clean)
+                for s_clean in _extract_item_clean_serials(item, deduplicate=True):
+                    s_key = s_clean.upper()
+                    serial_display[sku].setdefault(s_key, s_clean)
+                    serial_balances[sku][wh][s_key] = serial_balances[sku][wh].get(s_key, 0) - 1
+
+    for sku, wh_bal_map in serial_balances.items():
+        disp_map = serial_display.get(sku, {})
+        for wh, s_map in wh_bal_map.items():
+            ensure_bucket(sku, wh)
+            serials[sku][wh] = {disp_map.get(s_key, s_key) for s_key, bal in s_map.items() if bal > 0}
 
     if sync_me_stock_with_serials and seen_skus:
-        catalog = catalog_by_sku if catalog_by_sku is not None else _load_products_catalog_by_sku(seen_skus)
         for sku in seen_skus:
             prod = catalog.get(sku.upper(), {})
             if str(prod.get('category') or '').strip() == 'ME':
@@ -546,11 +712,32 @@ def _compute_live_stock_and_serials(
     return stock, serials
 
 
+def _lookup_case_insensitive_wh_bucket(wh_dict: Dict[str, Any], target_wh: str, default: Any):
+    if target_wh in wh_dict:
+        return wh_dict[target_wh]
+    target_low = target_wh.strip().lower()
+    for k, v in wh_dict.items():
+        if k.strip().lower() == target_low:
+            return v
+    return default
+
+
+def _lookup_case_insensitive_sku_map(sku_dict: Dict[str, Dict[str, Any]], target_sku: str) -> Dict[str, Any]:
+    if target_sku in sku_dict:
+        return sku_dict[target_sku]
+    target_up = target_sku.strip().upper()
+    for k, v in sku_dict.items():
+        if k.strip().upper() == target_up:
+            return v
+    return {}
+
+
 def validate_inventory_document_mutation(
     resource_name: str,
     doc_id: str,
     data: Dict[str, Any],
     existing_obj: Optional[Any] = None,
+    force_server_created_at: bool = False,
 ) -> Dict[str, Any]:
     """
     Normaliza y valida consistencia de stock y seriales ME en mutaciones directas (POST/PUT)
@@ -560,12 +747,20 @@ def validate_inventory_document_mutation(
         return data
 
     normalized = dict(data)
+    canonical_wh_map = _load_canonical_warehouses_map()
     for wh_key in ('warehouse', 'originWarehouse', 'destWarehouse'):
         if wh_key in normalized and isinstance(normalized[wh_key], str):
-            normalized[wh_key] = normalized[wh_key].strip()
+            clean_wh_val = normalized[wh_key].strip()
+            normalized[wh_key] = canonical_wh_map.get(clean_wh_val.lower(), clean_wh_val) if clean_wh_val else ''
 
-    if existing_obj is None and resource_name in ('ingresos', 'traslados') and not normalized.get('createdAt'):
-        normalized['createdAt'] = timezone.now().isoformat()
+    if 'date' in normalized and normalized.get('date') is not None:
+        norm_date = _normalize_inventory_date(normalized.get('date'))
+        if norm_date:
+            normalized['date'] = norm_date
+
+    if existing_obj is None and resource_name in ('ingresos', 'traslados', 'salidas'):
+        if force_server_created_at or not normalized.get('createdAt'):
+            normalized['createdAt'] = timezone.now().isoformat()
     elif existing_obj is not None and isinstance(existing_obj.data, dict):
         if existing_obj.data.get('createdAt') and not normalized.get('createdAt'):
             normalized['createdAt'] = existing_obj.data['createdAt']
@@ -592,27 +787,35 @@ def validate_inventory_document_mutation(
 
     clean_items: List[Dict[str, Any]] = []
     me_serials_in_doc: Dict[str, List[str]] = {}
+    me_serials_by_sku_wh: Dict[Tuple[str, str], List[str]] = {}
     me_qty_by_sku: Dict[str, int] = {}
 
     for idx, it in enumerate(raw_items):
         if not isinstance(it, dict):
             raise BillingValidationError(f"El ítem #{idx + 1} del documento {doc_id} es inválido.")
-        sku = str(it.get('sku') or '').strip()
-        if not sku:
+        raw_sku = str(it.get('sku') or '').strip()
+        if not raw_sku:
             raise BillingValidationError(f"El ítem #{idx + 1} del documento {doc_id} no tiene SKU.")
         try:
             qty = int(it.get('qty') or 0)
         except (TypeError, ValueError):
             qty = 0
         if qty < 1:
-            raise BillingValidationError(f"La cantidad para el SKU '{sku}' debe ser mayor a 0.")
+            raise BillingValidationError(f"La cantidad para el SKU '{raw_sku}' debe ser mayor a 0.")
 
-        prod = catalog.get(sku.upper(), {})
+        prod = catalog.get(raw_sku.upper(), {})
+        sku = str(prod.get('sku') or raw_sku).strip()
+        target_skus.add(sku)
         authoritative_cat = str(prod.get('category') or it.get('category') or '').strip()
-        raw_serials = [str(s).strip() for s in (it.get('serials') or []) if str(s).strip()]
+        raw_serials = _extract_item_clean_serials(it, deduplicate=False)
 
-        if len(raw_serials) != len(set(raw_serials)):
+        if len({s.upper() for s in raw_serials}) != len(raw_serials):
             raise BillingValidationError(f"Hay seriales repetidos en el ítem '{sku}' del documento {doc_id}.")
+
+        clean_it_wh = ''
+        if isinstance(it.get('warehouse'), str) and it.get('warehouse').strip():
+            raw_it_wh = it['warehouse'].strip()
+            clean_it_wh = canonical_wh_map.get(raw_it_wh.lower(), raw_it_wh)
 
         if authoritative_cat == 'ME':
             if len(raw_serials) != qty:
@@ -621,12 +824,18 @@ def validate_inventory_document_mutation(
                     f"(recibidos: {len(raw_serials)}). Ajuste los seriales antes de guardar."
                 )
             bucket = me_serials_in_doc.setdefault(sku, [])
+            existing_uppers = {x.upper() for x in bucket}
             for s in raw_serials:
-                if s in bucket:
+                if s.upper() in existing_uppers:
                     raise BillingValidationError(
                         f"El serial '{s}' está duplicado dentro del mismo documento {doc_id} para '{sku}'."
                     )
+                existing_uppers.add(s.upper())
                 bucket.append(s)
+
+            eff_wh = clean_it_wh or str(normalized.get('warehouse') or '').strip()
+            wh_bucket = me_serials_by_sku_wh.setdefault((sku, eff_wh), [])
+            wh_bucket.extend(raw_serials)
             me_qty_by_sku[sku] = me_qty_by_sku.get(sku, 0) + qty
 
         clean_it = dict(it)
@@ -634,8 +843,8 @@ def validate_inventory_document_mutation(
         clean_it['qty'] = qty
         if authoritative_cat:
             clean_it['category'] = authoritative_cat
-        if isinstance(clean_it.get('warehouse'), str):
-            clean_it['warehouse'] = clean_it['warehouse'].strip()
+        if 'warehouse' in clean_it:
+            clean_it['warehouse'] = clean_it_wh
         clean_it['serials'] = raw_serials
         clean_items.append(clean_it)
 
@@ -644,7 +853,7 @@ def validate_inventory_document_mutation(
     if resource_name == 'traslados':
         orig = str(normalized.get('originWarehouse') or '').strip()
         dest = str(normalized.get('destWarehouse') or '').strip()
-        if orig and dest and orig == dest:
+        if orig and dest and orig.lower() == dest.lower():
             raise BillingValidationError("Las bodegas de origen y destino del traslado deben ser diferentes.")
 
     if not me_serials_in_doc and existing_obj is None:
@@ -662,11 +871,12 @@ def validate_inventory_document_mutation(
         # 1. Al ingresar sano, evitar duplicar seriales que ya están activos en inventario
         if not is_damaged:
             for sku, req_serials in me_serials_in_doc.items():
-                active_by_wh = live_serials.get(sku, {})
+                active_by_wh = _lookup_case_insensitive_sku_map(live_serials, sku)
                 duplicates = []
                 for s in req_serials:
+                    s_up = s.upper()
                     for wh_name, s_set in active_by_wh.items():
-                        if s in s_set:
+                        if any(av.upper() == s_up for av in s_set):
                             duplicates.append(f"{s} (ya en {wh_name})")
                             break
                 if duplicates:
@@ -682,18 +892,18 @@ def validate_inventory_document_mutation(
                 for old_it in (existing_obj.data.get('items') or []):
                     if not isinstance(old_it, dict):
                         continue
-                    o_sku = str(old_it.get('sku') or '').strip()
-                    if str(catalog.get(o_sku.upper(), {}).get('category') or old_it.get('category') or '').strip() != 'ME':
+                    o_raw_sku = str(old_it.get('sku') or '').strip()
+                    o_prod = catalog.get(o_raw_sku.upper(), {})
+                    o_sku = str(o_prod.get('sku') or o_raw_sku).strip()
+                    if str(o_prod.get('category') or old_it.get('category') or '').strip() != 'ME':
                         continue
-                    for s in (old_it.get('serials') or []):
-                        sc = str(s).strip()
-                        if sc:
-                            old_serials_by_sku.setdefault(o_sku, set()).add(sc)
+                    for sc in _extract_item_clean_serials(old_it, deduplicate=True):
+                        old_serials_by_sku.setdefault(o_sku, set()).add(sc)
 
                 removed_by_sku: Dict[str, Set[str]] = {}
                 for o_sku, old_set in old_serials_by_sku.items():
-                    new_set = set() if is_damaged else set(me_serials_in_doc.get(o_sku, []))
-                    diff = old_set - new_set
+                    new_uppers = set() if is_damaged else {x.upper() for x in me_serials_in_doc.get(o_sku, [])}
+                    diff = {old_s for old_s in old_set if old_s.upper() not in new_uppers}
                     if diff:
                         removed_by_sku[o_sku] = diff
 
@@ -709,29 +919,43 @@ def validate_inventory_document_mutation(
     elif resource_name == 'traslados':
         orig = str(normalized.get('originWarehouse') or '').strip()
         if orig:
+            canonical_serial_map_by_sku: Dict[str, Dict[str, str]] = {}
             for sku, req_serials in me_serials_in_doc.items():
-                avail_set = live_serials.get(sku, {}).get(orig, set())
-                missing = [s for s in req_serials if s not in avail_set]
+                sku_wh_map = _lookup_case_insensitive_sku_map(live_serials, sku)
+                avail_set = _lookup_case_insensitive_wh_bucket(sku_wh_map, orig, set())
+                avail_by_upper = {av.upper(): av for av in avail_set}
+                missing = [s for s in req_serials if s.upper() not in avail_by_upper]
                 if missing:
                     raise ConcurrencyConflictError(
                         f"No se puede trasladar desde '{orig}': serial(es) no disponibles para '{sku}': {', '.join(missing)}."
                     )
+                canonical_serial_map_by_sku[sku.upper()] = avail_by_upper
+
+            for clean_it in clean_items:
+                c_map = canonical_serial_map_by_sku.get(clean_it['sku'].upper())
+                if c_map and clean_it.get('serials'):
+                    clean_it['serials'] = [c_map.get(s.upper(), s) for s in clean_it['serials']]
 
     elif resource_name == 'salidas' and existing_obj is not None:
-        doc_wh = str(normalized.get('warehouse') or '').strip()
-        for sku, req_serials in me_serials_in_doc.items():
-            wh = doc_wh
-            if not wh:
-                for it in clean_items:
-                    if it['sku'] == sku and it.get('warehouse'):
-                        wh = str(it['warehouse']).strip()
-                        break
-            avail_set = live_serials.get(sku, {}).get(wh, set())
-            missing = [s for s in req_serials if s not in avail_set]
+        canonical_serial_map_by_sku_wh: Dict[Tuple[str, str], Dict[str, str]] = {}
+        for (sku, wh), req_serials in me_serials_by_sku_wh.items():
+            sku_wh_map = _lookup_case_insensitive_sku_map(live_serials, sku)
+            avail_set = _lookup_case_insensitive_wh_bucket(sku_wh_map, wh, set())
+            avail_by_upper = {av.upper(): av for av in avail_set}
+            missing = [s for s in req_serials if s.upper() not in avail_by_upper]
             if missing:
                 raise ConcurrencyConflictError(
                     f"No se puede actualizar la salida en '{wh}': serial(es) no disponibles para '{sku}': {', '.join(missing)}."
                 )
+            canonical_serial_map_by_sku_wh[(sku.upper(), wh.lower())] = avail_by_upper
+
+        doc_wh = str(normalized.get('warehouse') or '').strip()
+        for clean_it in clean_items:
+            eff_wh = str(clean_it.get('warehouse') or doc_wh or '').strip()
+            c_map = canonical_serial_map_by_sku_wh.get((clean_it['sku'].upper(), eff_wh.lower()))
+            if c_map and clean_it.get('serials'):
+                clean_it['serials'] = [c_map.get(s.upper(), s) for s in clean_it['serials']]
+
         # Mantener campo ean coherente con los seriales ME editados
         me_all_serials = [
             s for it in clean_items if it.get('category') == 'ME' for s in (it.get('serials') or [])
@@ -752,6 +976,11 @@ def _find_salidas_using_serials(serials_by_sku: Dict[str, Set[str]]) -> List[str
     conflicts: List[str] = []
     if not serials_by_sku:
         return conflicts
+    target_uppers_by_sku_upper: Dict[str, Set[str]] = {
+        k.strip().upper(): {s.strip().upper() for s in v if str(s or '').strip()}
+        for k, v in serials_by_sku.items()
+        if k.strip()
+    }
     for sal_id, sdata in Salida.objects.only('id', 'data').values_list('id', 'data'):
         if not isinstance(sdata, dict):
             continue
@@ -759,9 +988,13 @@ def _find_salidas_using_serials(serials_by_sku: Dict[str, Set[str]]) -> List[str
             if not isinstance(it, dict):
                 continue
             sku = str(it.get('sku') or '').strip()
-            if sku not in serials_by_sku:
+            sku_up = sku.upper()
+            if sku_up not in target_uppers_by_sku_upper:
                 continue
-            used = [str(s).strip() for s in (it.get('serials') or []) if str(s).strip() in serials_by_sku[sku]]
+            used = [
+                sc for sc in _extract_item_clean_serials(it, deduplicate=True)
+                if sc.upper() in target_uppers_by_sku_upper[sku_up]
+            ]
             if used:
                 conflicts.append(f"{sku} [{', '.join(used)}] en {sal_id}")
     return conflicts
@@ -795,10 +1028,8 @@ def validate_inventory_document_deletion(resource_name: str, doc_id: str) -> Non
         sku = str(it.get('sku') or '').strip()
         if str(catalog.get(sku.upper(), {}).get('category') or it.get('category') or '').strip() != 'ME':
             continue
-        for s in (it.get('serials') or []):
-            sc = str(s).strip()
-            if sc:
-                serials_by_sku.setdefault(sku, set()).add(sc)
+        for sc in _extract_item_clean_serials(it, deduplicate=True):
+            serials_by_sku.setdefault(sku, set()).add(sc)
 
     if not serials_by_sku:
         return
@@ -819,8 +1050,10 @@ def _validate_salida_payload_and_inventory(
     if not isinstance(raw_salida, dict):
         raise BillingValidationError("Los datos de la salida deben ser un objeto JSON.")
 
-    warehouse = str(raw_salida.get('warehouse') or '').strip()
-    date_val = str(raw_salida.get('date') or '').strip()
+    canonical_wh_map = _load_canonical_warehouses_map()
+    raw_warehouse = str(raw_salida.get('warehouse') or '').strip()
+    warehouse = canonical_wh_map.get(raw_warehouse.lower(), raw_warehouse) if raw_warehouse else ''
+    date_val = _normalize_inventory_date(raw_salida.get('date'))
     pve = str(raw_salida.get('pve') or '').strip()
     if not warehouse or not date_val:
         raise BillingValidationError("La fecha y la bodega de origen son obligatorias para procesar la salida.")
@@ -852,17 +1085,18 @@ def _validate_salida_payload_and_inventory(
     for idx, item in enumerate(raw_items):
         if not isinstance(item, dict):
             raise BillingValidationError(f"El ítem de salida #{idx + 1} es inválido.")
-        sku = str(item.get('sku') or '').strip()
-        if not sku:
+        raw_sku = str(item.get('sku') or '').strip()
+        if not raw_sku:
             raise BillingValidationError(f"El ítem de salida #{idx + 1} no tiene SKU.")
         try:
             qty = int(item.get('qty') or 0)
         except (TypeError, ValueError):
             qty = 0
         if qty < 1:
-            raise BillingValidationError(f"La cantidad para el SKU '{sku}' debe ser mayor a 0.")
+            raise BillingValidationError(f"La cantidad para el SKU '{raw_sku}' debe ser mayor a 0.")
 
-        db_prod = catalog_by_sku.get(sku.upper(), {})
+        db_prod = catalog_by_sku.get(raw_sku.upper(), {})
+        sku = str(db_prod.get('sku') or raw_sku).strip()
         authoritative_cat = str(db_prod.get('category') or item.get('category') or '').strip()
         authoritative_name = str(item.get('name') or db_prod.get('name') or sku).strip()
 
@@ -871,12 +1105,13 @@ def _validate_salida_payload_and_inventory(
                 "Toda salida de productos ME o Accesorios ME desde Ventas debe emitir su Factura de Venta en la misma transacción."
             )
 
-        item_wh = str(warehouse or item.get('warehouse') or '').strip()
+        raw_item_wh = str(item.get('warehouse') or warehouse or '').strip()
+        item_wh = canonical_wh_map.get(raw_item_wh.lower(), raw_item_wh) if raw_item_wh else warehouse
         target_skus.add(sku)
         requested_qty_by_sku_wh[(sku, item_wh)] = requested_qty_by_sku_wh.get((sku, item_wh), 0) + qty
 
-        item_serials = [str(s).strip() for s in (item.get('serials') or []) if str(s).strip()]
-        if len(item_serials) != len(set(item_serials)):
+        item_serials = _extract_item_clean_serials(item, deduplicate=False)
+        if len({s.upper() for s in item_serials}) != len(item_serials):
             raise BillingValidationError(f"Hay seriales repetidos en el mismo ítem para el SKU '{sku}'.")
 
         if authoritative_cat == 'ME' and len(item_serials) != qty:
@@ -886,9 +1121,11 @@ def _validate_salida_payload_and_inventory(
 
         if item_serials:
             bucket = requested_serials_by_sku_wh.setdefault((sku, item_wh), [])
+            bucket_uppers = {x.upper() for x in bucket}
             for s in item_serials:
-                if s in bucket:
+                if s.upper() in bucket_uppers:
                     raise BillingValidationError(f"El serial '{s}' está duplicado dentro de la misma salida.")
+                bucket_uppers.add(s.upper())
                 bucket.append(s)
 
         try:
@@ -912,19 +1149,29 @@ def _validate_salida_payload_and_inventory(
     )
 
     for (sku, wh), req_qty in requested_qty_by_sku_wh.items():
-        avail_qty = live_stock.get(sku, {}).get(wh, 0)
+        sku_stock_map = _lookup_case_insensitive_sku_map(live_stock, sku)
+        avail_qty = _lookup_case_insensitive_wh_bucket(sku_stock_map, wh, 0)
         if req_qty > avail_qty:
             raise ConcurrencyConflictError(
                 f"Stock insuficiente en '{wh}' para '{sku}'. Disponible actual: {avail_qty} uds, solicitado: {req_qty} uds."
             )
 
+    canonical_serials_by_sku_wh: Dict[Tuple[str, str], Dict[str, str]] = {}
     for (sku, wh), req_serials in requested_serials_by_sku_wh.items():
-        avail_set = live_serials.get(sku, {}).get(wh, set())
-        missing = [s for s in req_serials if s not in avail_set]
+        sku_serial_map = _lookup_case_insensitive_sku_map(live_serials, sku)
+        avail_set = _lookup_case_insensitive_wh_bucket(sku_serial_map, wh, set())
+        avail_by_upper = {av.upper(): av for av in avail_set}
+        missing = [s for s in req_serials if s.upper() not in avail_by_upper]
         if missing:
             raise ConcurrencyConflictError(
                 f"Serial(es) no disponibles o ya despachados en '{wh}' para '{sku}': {', '.join(missing)}."
             )
+        canonical_serials_by_sku_wh[(sku.upper(), wh.lower())] = avail_by_upper
+
+    for norm_item in normalized_items:
+        c_map = canonical_serials_by_sku_wh.get((norm_item['sku'].upper(), norm_item['warehouse'].lower()))
+        if c_map and norm_item.get('serials'):
+            norm_item['serials'] = [c_map.get(s.upper(), s) for s in norm_item['serials']]
 
     clean_salida = {
         'date': date_val,

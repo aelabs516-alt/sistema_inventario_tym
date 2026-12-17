@@ -448,6 +448,8 @@ function applyInitialStatePayload(data, triggerAppShow = true) {
   Object.assign(State, data);
   State.facturacion = deduplicateCollectionById(State.facturacion, "id");
   State.salidas = deduplicateCollectionById(State.salidas, "id");
+  State.ingresos = deduplicateCollectionById(State.ingresos, "id");
+  State.traslados = deduplicateCollectionById(State.traslados, "id");
   if (!Array.isArray(State.pve) || State.pve.length === 0) {
     State.pve = [...DEFAULT_PVE];
   }
@@ -480,6 +482,14 @@ function applyInitialStatePayload(data, triggerAppShow = true) {
     const docsMod = document.getElementById("module-documentos");
     if (docsMod && !docsMod.classList.contains("hidden") && typeof renderDocumentsHistory === "function") {
       renderDocumentsHistory();
+    }
+    const stockMod = document.getElementById("module-stock");
+    if (stockMod && !stockMod.classList.contains("hidden") && typeof renderStockProjectionsTable === "function") {
+      renderStockProjectionsTable();
+    }
+    const stockBasicMod = document.getElementById("module-stock-basic");
+    if (stockBasicMod && !stockBasicMod.classList.contains("hidden") && typeof renderStockBasicTable === "function") {
+      renderStockBasicTable();
     }
   }
 
@@ -597,6 +607,101 @@ function refreshIconsIn(rootEl) {
 }
 
 // --- CALCULADORES DE INVENTARIO EN TIEMPO REAL ---
+function getLocalTodayYMD(refDate = null) {
+  const d = refDate instanceof Date ? refDate : new Date();
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function normalizeInventoryDate(rawDate) {
+  if (rawDate === null || rawDate === undefined || typeof rawDate === "boolean") return "";
+  if (typeof rawDate === "number" && Number.isFinite(rawDate)) {
+    const num = Math.trunc(rawDate);
+    if (num >= 20000 && num <= 90000) {
+      const excelEpochUtc = Date.UTC(1899, 11, 30) + num * 86400000;
+      return new Date(excelEpochUtc).toISOString().slice(0, 10);
+    }
+  }
+  const text = String(rawDate).trim();
+  if (!text) return "";
+  const head = text.split(/[T\s]/)[0].trim();
+  if (/^\d{5}$/.test(head)) {
+    const num = parseInt(head, 10);
+    if (num >= 20000 && num <= 90000) {
+      const excelEpochUtc = Date.UTC(1899, 11, 30) + num * 86400000;
+      return new Date(excelEpochUtc).toISOString().slice(0, 10);
+    }
+  }
+  const mYmd = head.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  if (mYmd) {
+    const y = parseInt(mYmd[1], 10);
+    const mo = parseInt(mYmd[2], 10);
+    const d = parseInt(mYmd[3], 10);
+    if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      return `${String(y).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    }
+  }
+  const mDmy = head.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/);
+  if (mDmy) {
+    const p1 = parseInt(mDmy[1], 10);
+    const p2 = parseInt(mDmy[2], 10);
+    const y = parseInt(mDmy[3], 10);
+    if (p2 >= 1 && p2 <= 12 && p1 >= 1 && p1 <= 31) {
+      return `${String(y).padStart(4, "0")}-${String(p2).padStart(2, "0")}-${String(p1).padStart(2, "0")}`;
+    }
+    if (p1 >= 1 && p1 <= 12 && p2 >= 1 && p2 <= 31) {
+      return `${String(y).padStart(4, "0")}-${String(p1).padStart(2, "0")}-${String(p2).padStart(2, "0")}`;
+    }
+  }
+  return head.slice(0, 10);
+}
+
+function normalizeCreatedAtSortKey(rawCreated) {
+  const s = String(rawCreated || "").trim();
+  if (!s) return "";
+  const ms = Date.parse(s);
+  if (!Number.isNaN(ms)) {
+    return new Date(ms).toISOString();
+  }
+  return s;
+}
+
+function extractItemCleanSerials(item) {
+  if (!item || typeof item !== "object") return [];
+  const extracted = [];
+  if (Array.isArray(item.serials)) {
+    item.serials.forEach(s => {
+      const sc = String(s || "").trim();
+      if (sc) extracted.push(sc);
+    });
+  } else if (typeof item.serials === "string" && item.serials.trim()) {
+    item.serials.split(/[\n,;]+/).forEach(part => {
+      const sc = part.trim();
+      if (sc) extracted.push(sc);
+    });
+  }
+  if (item.serial !== undefined && item.serial !== null && String(item.serial).trim()) {
+    const scSingle = String(item.serial).trim();
+    const upperSingle = scSingle.toUpperCase();
+    if (!extracted.some(x => x.toUpperCase() === upperSingle)) {
+      extracted.push(scSingle);
+    }
+  }
+  const out = [];
+  const seenUpper = new Set();
+  for (let i = 0; i < extracted.length; i++) {
+    const sc = extracted[i];
+    const su = sc.toUpperCase();
+    if (!seenUpper.has(su)) {
+      seenUpper.add(su);
+      out.push(sc);
+    }
+  }
+  return out;
+}
+
 function isDamagedCondition(cond) {
   return String(cond || "")
     .trim()
@@ -618,9 +723,8 @@ function compareInventoryEvents(a, b) {
   return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
 }
 
-// Calcula stock neto y seriales disponibles en una sola pasada cronológica determinística.
-// Para productos categoría ME, el stock vendible siempre coincide exactamente con el conteo
-// de seriales sanos disponibles en cada bodega.
+// Calcula stock neto y seriales disponibles mediante libro mayor firmado por (sku, bodega, serial)
+// en paridad exacta con `_compute_live_stock_and_serials` del backend.
 function buildInventorySnapshot() {
   const sig = getStateCountsSignature();
   if (
@@ -636,6 +740,42 @@ function buildInventorySnapshot() {
 
   const stock = {}; // Estructura: { sku: { warehouse: qty } }
   const serials = Object.create(null); // Estructura: { sku: { warehouse: Set<serial> } }
+  const serialBalances = Object.create(null); // Estructura: { sku: { warehouse: { serialUpper: balance } } }
+  const serialDisplay = Object.create(null); // Estructura: { sku: { serialUpper: displaySerial } }
+
+  const canonicalSkuByUpper = Object.create(null);
+  const canonicalWhByLower = Object.create(null);
+
+  (State.warehouses || []).forEach(w => {
+    const wh = String(w || "").trim();
+    if (wh && !canonicalWhByLower[wh.toLowerCase()]) {
+      canonicalWhByLower[wh.toLowerCase()] = wh;
+    }
+  });
+
+  (State.products || []).forEach(p => {
+    if (!p || !p.sku) return;
+    const sku = String(p.sku).trim();
+    if (sku && !canonicalSkuByUpper[sku.toUpperCase()]) {
+      canonicalSkuByUpper[sku.toUpperCase()] = sku;
+    }
+  });
+
+  const resolveSku = (rawSku) => {
+    const clean = String(rawSku || "").trim();
+    if (!clean) return "";
+    const u = clean.toUpperCase();
+    if (!canonicalSkuByUpper[u]) canonicalSkuByUpper[u] = clean;
+    return canonicalSkuByUpper[u];
+  };
+
+  const resolveWh = (rawWh) => {
+    const clean = String(rawWh || "").trim();
+    if (!clean) return "";
+    const low = clean.toLowerCase();
+    if (!canonicalWhByLower[low]) canonicalWhByLower[low] = clean;
+    return canonicalWhByLower[low];
+  };
 
   const ensureBucket = (sku, wh) => {
     if (!sku || !wh) return null;
@@ -643,16 +783,19 @@ function buildInventorySnapshot() {
     if (stock[sku][wh] === undefined) stock[sku][wh] = 0;
     if (!serials[sku]) serials[sku] = Object.create(null);
     if (!serials[sku][wh]) serials[sku][wh] = new Set();
-    return serials[sku][wh];
+    if (!serialBalances[sku]) serialBalances[sku] = Object.create(null);
+    if (!serialBalances[sku][wh]) serialBalances[sku][wh] = Object.create(null);
+    if (!serialDisplay[sku]) serialDisplay[sku] = Object.create(null);
+    return serialBalances[sku][wh];
   };
 
   // Inicializar productos y bodegas conocidos en 0
   (State.products || []).forEach(p => {
     if (!p || !p.sku) return;
-    const sku = String(p.sku).trim();
+    const sku = resolveSku(p.sku);
     if (!stock[sku]) stock[sku] = {};
     (State.warehouses || []).forEach(w => {
-      const wh = String(w || "").trim();
+      const wh = resolveWh(w);
       if (wh && stock[sku][wh] === undefined) stock[sku][wh] = 0;
     });
   });
@@ -662,8 +805,8 @@ function buildInventorySnapshot() {
   (State.ingresos || []).forEach(doc => {
     if (!doc) return;
     events.push({
-      date: String(doc.date || "").trim().slice(0, 10),
-      createdAt: String(doc.createdAt || "").trim(),
+      date: normalizeInventoryDate(doc.date),
+      createdAt: normalizeCreatedAtSortKey(doc.createdAt),
       priority: 0,
       numId: extractDocNumericOrder(doc.id),
       id: String(doc.id || ""),
@@ -674,8 +817,8 @@ function buildInventorySnapshot() {
   (State.traslados || []).forEach(doc => {
     if (!doc) return;
     events.push({
-      date: String(doc.date || "").trim().slice(0, 10),
-      createdAt: String(doc.createdAt || "").trim(),
+      date: normalizeInventoryDate(doc.date),
+      createdAt: normalizeCreatedAtSortKey(doc.createdAt),
       priority: 1,
       numId: extractDocNumericOrder(doc.id),
       id: String(doc.id || ""),
@@ -686,8 +829,8 @@ function buildInventorySnapshot() {
   (State.salidas || []).forEach(doc => {
     if (!doc) return;
     events.push({
-      date: String(doc.date || "").trim().slice(0, 10),
-      createdAt: String(doc.createdAt || "").trim(),
+      date: normalizeInventoryDate(doc.date),
+      createdAt: normalizeCreatedAtSortKey(doc.createdAt),
       priority: 2,
       numId: extractDocNumericOrder(doc.id),
       id: String(doc.id || ""),
@@ -703,73 +846,98 @@ function buildInventorySnapshot() {
     if (!doc || !Array.isArray(doc.items)) return;
 
     if (ev.kind === "ingreso") {
-      const wh = String(doc.warehouse || "").trim();
+      const wh = resolveWh(doc.warehouse);
       if (!wh || isDamagedCondition(doc.condition)) return; // Excluye dañados de stock Y seriales
       doc.items.forEach(item => {
         if (!item) return;
-        const sku = String(item.sku || "").trim();
+        const sku = resolveSku(item.sku);
         if (!sku) return;
-        const set = ensureBucket(sku, wh);
+        const whBal = ensureBucket(sku, wh);
         stock[sku][wh] += parseInt(item.qty || 0, 10) || 0;
-        if (Array.isArray(item.serials)) {
-          item.serials.forEach(s => {
-            const sc = String(s || "").trim();
-            if (sc) set.add(sc);
-          });
+        const itemSerials = extractItemCleanSerials(item);
+        for (let i = 0; i < itemSerials.length; i++) {
+          const sc = itemSerials[i];
+          const sKey = sc.toUpperCase();
+          serialDisplay[sku][sKey] = sc;
+          let globalBal = 0;
+          const skuWhs = Object.keys(serialBalances[sku]);
+          for (let wIdx = 0; wIdx < skuWhs.length; wIdx++) {
+            globalBal += serialBalances[sku][skuWhs[wIdx]][sKey] || 0;
+          }
+          if (globalBal < 1) {
+            whBal[sKey] = (whBal[sKey] || 0) + 1;
+          }
         }
       });
     } else if (ev.kind === "traslado") {
-      const orig = String(doc.originWarehouse || "").trim();
-      const dest = String(doc.destWarehouse || "").trim();
+      const orig = resolveWh(doc.originWarehouse);
+      const dest = resolveWh(doc.destWarehouse);
       doc.items.forEach(item => {
         if (!item) return;
-        const sku = String(item.sku || "").trim();
+        const sku = resolveSku(item.sku);
         if (!sku) return;
         const qty = parseInt(item.qty || 0, 10) || 0;
+        const itemSerials = extractItemCleanSerials(item);
         if (orig) {
-          const origSet = ensureBucket(sku, orig);
+          const origBal = ensureBucket(sku, orig);
           stock[sku][orig] -= qty;
-          if (Array.isArray(item.serials)) {
-            item.serials.forEach(s => {
-              const sc = String(s || "").trim();
-              if (sc) origSet.delete(sc);
-            });
+          for (let i = 0; i < itemSerials.length; i++) {
+            const sc = itemSerials[i];
+            const sKey = sc.toUpperCase();
+            if (!serialDisplay[sku][sKey]) serialDisplay[sku][sKey] = sc;
+            origBal[sKey] = (origBal[sKey] || 0) - 1;
           }
         }
         if (dest) {
-          const destSet = ensureBucket(sku, dest);
+          const destBal = ensureBucket(sku, dest);
           stock[sku][dest] += qty;
-          if (Array.isArray(item.serials)) {
-            item.serials.forEach(s => {
-              const sc = String(s || "").trim();
-              if (sc) destSet.add(sc);
-            });
+          for (let i = 0; i < itemSerials.length; i++) {
+            const sc = itemSerials[i];
+            const sKey = sc.toUpperCase();
+            serialDisplay[sku][sKey] = sc;
+            destBal[sKey] = (destBal[sKey] || 0) + 1;
           }
         }
       });
     } else if (ev.kind === "salida") {
-      const docWh = String(doc.warehouse || "").trim();
+      const docWh = resolveWh(doc.warehouse);
       doc.items.forEach(item => {
         if (!item) return;
-        const sku = String(item.sku || "").trim();
-        const wh = docWh || String(item.warehouse || "").trim();
+        const sku = resolveSku(item.sku);
+        const wh = resolveWh(item.warehouse || docWh);
         if (!sku || !wh) return;
-        const set = ensureBucket(sku, wh);
+        const whBal = ensureBucket(sku, wh);
         stock[sku][wh] -= parseInt(item.qty || 0, 10) || 0;
-        if (Array.isArray(item.serials)) {
-          item.serials.forEach(s => {
-            const sc = String(s || "").trim();
-            if (sc) set.delete(sc);
-          });
+        const itemSerials = extractItemCleanSerials(item);
+        for (let i = 0; i < itemSerials.length; i++) {
+          const sc = itemSerials[i];
+          const sKey = sc.toUpperCase();
+          if (!serialDisplay[sku][sKey]) serialDisplay[sku][sKey] = sc;
+          whBal[sKey] = (whBal[sKey] || 0) - 1;
         }
       });
     }
   });
 
+  Object.keys(serialBalances).forEach(sku => {
+    const dispMap = serialDisplay[sku] || Object.create(null);
+    Object.keys(serialBalances[sku]).forEach(wh => {
+      ensureBucket(sku, wh);
+      const sMap = serialBalances[sku][wh];
+      const activeSet = new Set();
+      Object.keys(sMap).forEach(sKey => {
+        if (sMap[sKey] > 0) {
+          activeSet.add(dispMap[sKey] || sKey);
+        }
+      });
+      serials[sku][wh] = activeSet;
+    });
+  });
+
   // Fuente única de verdad para productos ME: stock vendible = cantidad exacta de seriales sanos disponibles
   (State.products || []).forEach(p => {
     if (!p || !p.sku || p.category !== "ME") return;
-    const sku = String(p.sku).trim();
+    const sku = resolveSku(p.sku);
     const whNames = new Set([
       ...Object.keys(stock[sku] || {}),
       ...Object.keys(serials[sku] || {})
@@ -2492,8 +2660,8 @@ function resetStockEntryForm() {
   currentEntryItems = [];
   document.getElementById("form-stock-entry").reset();
   
-  // Rellenar fecha de hoy
-  const today = new Date().toISOString().split("T")[0];
+  // Rellenar fecha de hoy (calendario local)
+  const today = getLocalTodayYMD();
   document.getElementById("entry-date").value = today;
 
   // Cargar select de Bodegas
@@ -2649,7 +2817,7 @@ document.getElementById("form-stock-entry").addEventListener("submit", async (e)
       showCustomAlert(resData.error || "No fue posible guardar el documento de ingreso en el servidor.", "error");
       return;
     }
-    upsertStateRecord("ingresos", newDoc, "id");
+    upsertStateRecord("ingresos", resData.document || newDoc, "id");
     updateSummaryWidget();
     resetStockEntryForm();
     showCustomAlert(`Documento de Ingreso ${id} procesado con éxito.`);
@@ -3091,7 +3259,7 @@ function resetStockExitForm() {
 
   updateCarrierGuideFileInfoUI();
 
-  const today = new Date().toISOString().split("T")[0];
+  const today = getLocalTodayYMD();
   document.getElementById("exit-date").value = today;
 
   // Cargar bodegas
@@ -3771,7 +3939,7 @@ function resetStockTransferForm() {
   currentTransferItems = [];
   document.getElementById("form-stock-transfer").reset();
 
-  const today = new Date().toISOString().split("T")[0];
+  const today = getLocalTodayYMD();
   document.getElementById("transfer-date").value = today;
 
   // Selects
@@ -3968,7 +4136,7 @@ document.getElementById("form-stock-transfer").addEventListener("submit", async 
       showCustomAlert(resData.error || "No fue posible guardar el traslado en el servidor.", "error");
       return;
     }
-    upsertStateRecord("traslados", transferDoc, "id");
+    upsertStateRecord("traslados", resData.document || transferDoc, "id");
     updateSummaryWidget();
     resetStockTransferForm();
     showCustomAlert(editId ? `Traslado ${id} modificado con éxito.` : `Documento de Traslado ${id} creado con éxito.`);
@@ -5435,7 +5603,7 @@ document.getElementById("form-import-general-xls").addEventListener("submit", (e
 
         for (let i = 0; i < json.length; i++) {
           const row = json[i];
-          const date = row["Fecha (AAAA-MM-DD)"] || new Date().toISOString().split("T")[0];
+          const date = normalizeInventoryDate(row["Fecha (AAAA-MM-DD)"]) || getLocalTodayYMD();
           const wh = row["Bodega"] || "Bodega";
           const cond = row["Condicion"] || "Nuevo";
           const obs = row["Observaciones"] || "Importación XLS masiva";
@@ -5490,7 +5658,7 @@ document.getElementById("form-import-general-xls").addEventListener("submit", (e
 
         for (let i = 0; i < json.length; i++) {
           const row = json[i];
-          const date = row["Fecha (AAAA-MM-DD)"] || new Date().toISOString().split("T")[0];
+          const date = normalizeInventoryDate(row["Fecha (AAAA-MM-DD)"]) || getLocalTodayYMD();
           const wh = row["Bodega"] || "Bodega";
           const pve = row["Punto_de_Venta"] || "Local";
           const sku = String(row["SKU"] || "").trim();
@@ -7520,7 +7688,7 @@ function openReservaCancelModal(index) {
   const modal = document.getElementById("modal-reserva-cancel");
   document.getElementById("reserva-cancel-idx").value = index;
   
-  const today = new Date().toISOString().split("T")[0];
+  const today = getLocalTodayYMD();
   document.getElementById("reserva-cancel-date").value = today;
   document.getElementById("reserva-cancel-reason").value = "";
   document.getElementById("reserva-cancel-refund").value = "";
@@ -7538,7 +7706,7 @@ function openReservaShipModal(index) {
   document.getElementById("reserva-ship-idx").value = index;
   
   // Set default date to today
-  const today = new Date().toISOString().split("T")[0];
+  const today = getLocalTodayYMD();
   document.getElementById("reserva-ship-date").value = today;
   document.getElementById("reserva-ship-invoice").value = "";
   document.getElementById("reserva-ship-pay-method").value = "";
@@ -7703,7 +7871,7 @@ function openReservaShipModal(index) {
     }
 
     const id = `RES-${String(State.reservas.length + 1).padStart(4, "0")}`;
-    const date = new Date().toISOString().split("T")[0];
+    const date = getLocalTodayYMD();
     State.reservas.push({ 
       id, 
       date, 
@@ -7981,7 +8149,7 @@ function downloadSystemBackup(filename) {
 let tempGarantiaMePieces = [];
 
 function initGarantiasModule() {
-  const today = new Date().toISOString().split("T")[0];
+  const today = getLocalTodayYMD();
   
   tempGarantiaMePieces = [];
   
@@ -10091,27 +10259,57 @@ function buildBaseSerialsIndex() {
 function getAvailableSerials(sku, warehouse) {
   const cleanSku = String(sku || "").trim();
   const cleanWh = String(warehouse || "").trim();
+  if (!cleanSku || !cleanWh) return [];
   const baseIndex = buildBaseSerialsIndex();
-  const baseSet = baseIndex[cleanSku]?.[cleanWh];
+
+  let whMap = baseIndex[cleanSku];
+  if (!whMap) {
+    const skuUp = cleanSku.toUpperCase();
+    const matchedSkuKey = Object.keys(baseIndex).find(k => k.toUpperCase() === skuUp);
+    if (matchedSkuKey) whMap = baseIndex[matchedSkuKey];
+  }
+  if (!whMap) return [];
+
+  let baseSet = whMap[cleanWh];
+  if (!baseSet) {
+    const whLow = cleanWh.toLowerCase();
+    const matchedWhKey = Object.keys(whMap).find(k => k.toLowerCase() === whLow);
+    if (matchedWhKey) baseSet = whMap[matchedWhKey];
+  }
   if (!baseSet || baseSet.size === 0) return [];
 
-  const available = new Set(baseSet);
+  const availableByUpper = new Map();
+  baseSet.forEach(s => {
+    const sc = String(s || "").trim();
+    if (sc) availableByUpper.set(sc.toUpperCase(), sc);
+  });
+
+  const cleanSkuUp = cleanSku.toUpperCase();
+  const cleanWhLow = cleanWh.toLowerCase();
 
   // Restar items ya añadidos en sesión activa
   currentExitItems.forEach(item => {
-    if (String(item.warehouse || "").trim() === cleanWh && String(item.sku || "").trim() === cleanSku && item.serials) {
-      item.serials.forEach(s => available.delete(String(s || "").trim()));
+    if (
+      String(item.warehouse || "").trim().toLowerCase() === cleanWhLow &&
+      String(item.sku || "").trim().toUpperCase() === cleanSkuUp &&
+      item.serials
+    ) {
+      item.serials.forEach(s => availableByUpper.delete(String(s || "").trim().toUpperCase()));
     }
   });
   const transferOrigEl = document.getElementById("transfer-origin-wh");
-  const transferOrigWh = transferOrigEl ? String(transferOrigEl.value || "").trim() : "";
+  const transferOrigWhLow = transferOrigEl ? String(transferOrigEl.value || "").trim().toLowerCase() : "";
   currentTransferItems.forEach(item => {
-    if (transferOrigWh === cleanWh && String(item.sku || "").trim() === cleanSku && item.serials) {
-      item.serials.forEach(s => available.delete(String(s || "").trim()));
+    if (
+      transferOrigWhLow === cleanWhLow &&
+      String(item.sku || "").trim().toUpperCase() === cleanSkuUp &&
+      item.serials
+    ) {
+      item.serials.forEach(s => availableByUpper.delete(String(s || "").trim().toUpperCase()));
     }
   });
 
-  return Array.from(available);
+  return Array.from(availableByUpper.values());
 }
 
 function openAssignSerialsModal(p, qty, callback, existingSerials = []) {
@@ -10516,7 +10714,7 @@ function resetFacturacionForm() {
   const retContainer = document.getElementById("container-facturacion-retencion");
   if (retContainer) retContainer.style.display = "none";
   const fechaInput = document.getElementById("facturacion-fecha");
-  if (fechaInput) fechaInput.value = new Date().toISOString().split("T")[0];
+  if (fechaInput) fechaInput.value = getLocalTodayYMD();
 
   const btnDeleteDoc = document.getElementById("btn-delete-factura-doc");
   const btnCancelEdit = document.getElementById("btn-cancel-edit-factura");
@@ -10559,7 +10757,7 @@ function getUnformattedFacturacionNum(val) {
 
 function initFacturacionModule() {
   if (!editingFacturaId) {
-    document.getElementById("facturacion-fecha").value = new Date().toISOString().split("T")[0];
+    document.getElementById("facturacion-fecha").value = getLocalTodayYMD();
   }
   
   const deptoSelect = document.getElementById("facturacion-departamento");
@@ -10955,7 +11153,7 @@ window.loadFacturaIntoForm = function(id) {
     }
   });
   
-  document.getElementById("facturacion-fecha").value = f.date || new Date().toISOString().split("T")[0];
+  document.getElementById("facturacion-fecha").value = f.date || getLocalTodayYMD();
   document.getElementById("facturacion-nombre").value = f.client || "";
   
   const nitInput = document.getElementById("facturacion-nit");
@@ -13830,7 +14028,7 @@ function openVentaFacturaModal(draft) {
   const consec = getNextFacturaConsecutivo("Factura De Venta");
   document.getElementById("vf-consecutivo").textContent = consec;
   refreshVentaFacturaConsecutivoPreview();
-  document.getElementById("vf-fecha").value = draft.date || new Date().toISOString().split("T")[0];
+  document.getElementById("vf-fecha").value = draft.date || getLocalTodayYMD();
   document.getElementById("vf-nombre").value = draft.clNombre || "";
 
   const nitInput = document.getElementById("vf-nit");

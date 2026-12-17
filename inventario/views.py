@@ -1046,6 +1046,7 @@ def api_resource(request, resource_name, resource_id=None):
                         resource_id,
                         data,
                         existing_obj=existing_obj,
+                        force_server_created_at=(existing_obj is None),
                     )
 
                 if existing_obj is not None:
@@ -1072,7 +1073,10 @@ def api_resource(request, resource_name, resource_id=None):
                 else:
                     revoke_user_sessions(resource_id)
 
-            return JsonResponse({'success': True, 'id': resource_id})
+            resp_body = {'success': True, 'id': resource_id}
+            if resource_name in ('ingresos', 'traslados') and isinstance(data, dict):
+                resp_body['document'] = data
+            return JsonResponse(resp_body)
         except ConcurrencyConflictError as ce:
             return JsonResponse({'error': str(ce)}, status=409)
         except IntegrityError:

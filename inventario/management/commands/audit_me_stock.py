@@ -6,9 +6,11 @@ from django.db import transaction
 from inventario.models import Ingreso, Product, Salida, Traslado
 from inventario.services import (
     _compute_live_stock_and_serials,
+    _extract_item_clean_serials,
     _inventory_event_sort_key,
     _is_damaged_condition,
     _load_products_catalog_by_sku,
+    _normalize_inventory_date,
 )
 
 
@@ -66,6 +68,13 @@ class Command(BaseCommand):
                         d[wh_key] = d[wh_key].strip()
                         changed = True
 
+                raw_date = d.get("date")
+                norm_date = _normalize_inventory_date(raw_date)
+                if norm_date and norm_date != raw_date:
+                    doc_fixes.append(f"[FECHA NORMALIZADA] {label} {obj.id} | {raw_date!r} -> {norm_date!r}")
+                    d["date"] = norm_date
+                    changed = True
+
                 cond = str(d.get("condition") or "").strip()
                 is_damaged = label == "INGRESO" and _is_damaged_condition(cond)
                 items = d.get("items") or []
@@ -89,7 +98,7 @@ class Command(BaseCommand):
                         changed = True
 
                     raw_serials = item.get("serials") or []
-                    clean_serials = list(dict.fromkeys(str(s).strip() for s in raw_serials if str(s).strip()))
+                    clean_serials = _extract_item_clean_serials(item, deduplicate=True)
                     if clean_serials != raw_serials:
                         doc_fixes.append(
                             f"[SERIALES NORMALIZADOS] {label} {obj.id} | SKU={sku} | {raw_serials} -> {clean_serials}"

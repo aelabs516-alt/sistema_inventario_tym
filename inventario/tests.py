@@ -1948,5 +1948,321 @@ class StockModuleTotalColumnTests(TestCase):
         self.assertEqual([(r["sku"], r["total"]) for r in d2["results"]], [("ME-001", 2)])
 
 
+class VentasYTrasladoSerialDeductionRegressionTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.admin_client = Client()
+        AppUser.objects.create(
+            id="admin@inventario.com",
+            data={
+                "email": "admin@inventario.com",
+                "username": "ADMIN",
+                "password": "StrongPassword2026!",
+                "name": "Admin",
+                "role": "Administrador",
+                "perms": [],
+            },
+        )
+        login_res = self.admin_client.post(
+            "/api/auth/login",
+            data=json.dumps({"email": "admin@inventario.com", "password": "StrongPassword2026!"}),
+            content_type="application/json",
+        )
+        self.assertEqual(login_res.status_code, 200)
+
+        for wh in ("Bodega Principal", "Bodega Norte"):
+            Warehouse.objects.create(id=wh, data=wh)
+
+        Product.objects.create(
+            id="ME-CAM-01",
+            data={
+                "sku": "ME-CAM-01",
+                "name": "Caminador Eléctrico Pro",
+                "category": "ME",
+                "barcode": "",
+            },
+        )
+
+    def _factura_payload(self, date_str="2026-04-17", serial="CAM-SER-001", qty=1):
+        return {
+            "date": date_str,
+            "docType": "Factura De Venta",
+            "client": "CLIENTE CAMINADOR",
+            "nit": "900555111",
+            "direccion": "CRA 45 # 10-20",
+            "telefono": "3005551122",
+            "departamento": "Antioquia",
+            "ciudad": "Medellín",
+            "correo": "CLIENTE@TEST.COM",
+            "observaciones": f"SERIALES / EAN: {serial}",
+            "items": [
+                {
+                    "rowType": "catalog",
+                    "sku": "ME-CAM-01",
+                    "qty": qty,
+                    "desc": "CAMINADOR ELÉCTRICO PRO",
+                    "unitPrice": 2400000,
+                    "discount": 0,
+                    "serials": [serial],
+                }
+            ],
+        }
+
+    def test_venta_caminador_deducts_serial_and_stock_even_with_client_server_clock_skew_or_non_iso_dates(self):
+        # Simular ingreso previo guardado con reloj de navegador adelantado (2026-12-17) y fecha formato DD/MM/YYYY
+        Ingreso.objects.create(
+            id="ING-CAM-01",
+            data={
+                "id": "ING-CAM-01",
+                "date": "17/12/2026",
+                "createdAt": "2026-12-17T19:00:00.000Z",
+                "warehouse": "Bodega Principal",
+                "condition": "Nuevo",
+                "items": [
+                    {
+                        "sku": "ME-CAM-01",
+                        "name": "Caminador Eléctrico Pro",
+                        "category": "ME",
+                        "qty": 2,
+                        "serials": ["CAM-SER-001", "CAM-SER-002"],
+                    }
+                ],
+            },
+        )
+
+        # Procesar venta del caminador con fecha real anterior (2026-04-17) o timestamp del servidor menor
+        sale_res = self.admin_client.post(
+            "/api/salidas/create-atomic",
+            data=json.dumps({
+                "idempotency_key": str(uuid.uuid4()),
+                "salida": {
+                    "date": "2026-04-17",
+                    "warehouse": "Bodega Principal",
+                    "pve": "Local",
+                    "client": "Nombre: CLIENTE CAMINADOR | Cédula: 900555111 | Contacto: 3005551122",
+                    "ean": "CAM-SER-001",
+                    "items": [
+                        {
+                            "sku": "ME-CAM-01",
+                            "name": "Caminador Eléctrico Pro",
+                            "category": "ME",
+                            "qty": 1,
+                            "price": 2400000,
+                            "warehouse": "Bodega Principal",
+                            "serials": ["cam-ser-001"],  # Incluso con variación de mayúsculas/minúsculas
+                        }
+                    ],
+                },
+                "factura": self._factura_payload("2026-04-17", "CAM-SER-001", 1),
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(sale_res.status_code, 201, sale_res.content)
+
+        # Verificar que CAM-SER-001 fue descontado y solo queda CAM-SER-002 (1 unidad)
+        stock, serials = _compute_live_stock_and_serials({"ME-CAM-01"})
+        self.assertEqual(stock["ME-CAM-01"]["Bodega Principal"], 1)
+        self.assertEqual(serials["ME-CAM-01"]["Bodega Principal"], {"CAM-SER-002"})
+
+        summary_res = self.admin_client.get("/api/stock/summary", {"products": "ME-CAM-01"})
+        self.assertEqual(summary_res.status_code, 200)
+        row = summary_res.json()["results"][0]
+        self.assertEqual(row["total"], 1)
+        by_wh = {b["warehouse"]: b for b in row["stock_fisico"]}
+        self.assertEqual(by_wh["Bodega Principal"]["qty"], 1)
+        self.assertEqual(by_wh["Bodega Principal"]["serials"], ["CAM-SER-002"])
+
+        # Intentar volver a vender CAM-SER-001 debe ser rechazado con 409
+        dup_sale = self.admin_client.post(
+            "/api/salidas/create-atomic",
+            data=json.dumps({
+                "idempotency_key": str(uuid.uuid4()),
+                "salida": {
+                    "date": "2026-04-17",
+                    "warehouse": "Bodega Principal",
+                    "pve": "Local",
+                    "items": [
+                        {
+                            "sku": "ME-CAM-01",
+                            "category": "ME",
+                            "qty": 1,
+                            "price": 2400000,
+                            "serials": ["CAM-SER-001"],
+                        }
+                    ],
+                },
+                "factura": self._factura_payload("2026-04-17", "CAM-SER-001", 1),
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(dup_sale.status_code, 409)
+
+    def test_traslado_caminador_deducts_origin_and_places_in_destination_without_duplicating_serial(self):
+        # Ingreso con fecha/reloj adelantado respecto al traslado
+        Ingreso.objects.create(
+            id="ING-CAM-02",
+            data={
+                "id": "ING-CAM-02",
+                "date": "2026-12-18",
+                "createdAt": "2026-12-18T01:30:00.000Z",
+                "warehouse": "Bodega Principal",
+                "condition": "Nuevo",
+                "items": [
+                    {
+                        "sku": "ME-CAM-01",
+                        "name": "Caminador Eléctrico Pro",
+                        "category": "ME",
+                        "qty": 2,
+                        "serials": ["CAM-TR-101", "CAM-TR-102"],
+                    }
+                ],
+            },
+        )
+
+        # Traslado de 1 caminador (CAM-TR-101) de Bodega Principal -> Bodega Norte con fecha 2026-12-17
+        tra_res = self.admin_client.put(
+            "/api/traslados/TRA-0001",
+            data=json.dumps({
+                "id": "TRA-0001",
+                "date": "2026-12-17",
+                "originWarehouse": "Bodega Principal",
+                "destWarehouse": "Bodega Norte",
+                "createdAt": "2026-12-17T14:00:00.000Z",
+                "items": [
+                    {
+                        "sku": "ME-CAM-01",
+                        "name": "Caminador Eléctrico Pro",
+                        "qty": 1,
+                        "serials": ["CAM-TR-101"],
+                    }
+                ],
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(tra_res.status_code, 200, tra_res.content)
+
+        # Bodega que sale (Bodega Principal) DEBE descontar serial y artículo (queda 1: CAM-TR-102)
+        # Bodega que recibe (Bodega Norte) DEBE recibir serial y artículo (queda 1: CAM-TR-101)
+        # Total global DEBE mantenerse en 2 (nunca inflarse a 3)
+        stock, serials = _compute_live_stock_and_serials({"ME-CAM-01"})
+        self.assertEqual(stock["ME-CAM-01"]["Bodega Principal"], 1)
+        self.assertEqual(serials["ME-CAM-01"]["Bodega Principal"], {"CAM-TR-102"})
+        self.assertEqual(stock["ME-CAM-01"]["Bodega Norte"], 1)
+        self.assertEqual(serials["ME-CAM-01"]["Bodega Norte"], {"CAM-TR-101"})
+
+        summary_res = self.admin_client.get("/api/stock/summary", {"products": "ME-CAM-01"})
+        row = summary_res.json()["results"][0]
+        self.assertEqual(row["total"], 2)
+        by_wh = {b["warehouse"]: b for b in row["stock_fisico"]}
+        self.assertEqual(by_wh["Bodega Principal"], {"warehouse": "Bodega Principal", "qty": 1, "serials": ["CAM-TR-102"]})
+        self.assertEqual(by_wh["Bodega Norte"], {"warehouse": "Bodega Norte", "qty": 1, "serials": ["CAM-TR-101"]})
+
+        # Ahora vender CAM-TR-101 desde Bodega Norte debe dejar Bodega Norte en 0
+        sale_dest_res = self.admin_client.post(
+            "/api/salidas/create-atomic",
+            data=json.dumps({
+                "idempotency_key": str(uuid.uuid4()),
+                "salida": {
+                    "date": "2026-12-17",
+                    "warehouse": "Bodega Norte",
+                    "pve": "Local",
+                    "items": [
+                        {
+                            "sku": "ME-CAM-01",
+                            "category": "ME",
+                            "qty": 1,
+                            "price": 2400000,
+                            "warehouse": "Bodega Norte",
+                            "serials": ["CAM-TR-101"],
+                        }
+                    ],
+                },
+                "factura": self._factura_payload("2026-12-17", "CAM-TR-101", 1),
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(sale_dest_res.status_code, 201, sale_dest_res.content)
+
+        stock_after, serials_after = _compute_live_stock_and_serials({"ME-CAM-01"})
+        self.assertEqual(stock_after["ME-CAM-01"]["Bodega Principal"], 1)
+        self.assertEqual(serials_after["ME-CAM-01"]["Bodega Principal"], {"CAM-TR-102"})
+        self.assertEqual(stock_after["ME-CAM-01"]["Bodega Norte"], 0)
+        self.assertEqual(serials_after["ME-CAM-01"]["Bodega Norte"], set())
+
+    def test_api_ingreso_overrides_future_browser_clock_created_at_and_multi_warehouse_salida_deducts_per_item(self):
+        # 1. El navegador envía un createdAt futuro (reloj de PC desconfigurado en año 2099);
+        #    el servidor debe estampar su propio timezone.now() autoritativo.
+        ing1 = self.admin_client.put(
+            "/api/ingresos/ING-CLK-1",
+            data=json.dumps({
+                "id": "ING-CLK-1",
+                "date": "2026/06/15",
+                "createdAt": "2099-12-31T23:59:59.000Z",
+                "warehouse": "Bodega Principal",
+                "condition": "Nuevo",
+                "items": [{"sku": "ME-CAM-01", "category": "ME", "qty": 1, "serials": ["CAM-W1-01"]}],
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(ing1.status_code, 200)
+        saved_doc1 = ing1.json()["document"]
+        self.assertEqual(saved_doc1["date"], "2026-06-15")
+        self.assertNotIn("2099-", saved_doc1["createdAt"])
+
+        ing2 = self.admin_client.put(
+            "/api/ingresos/ING-CLK-2",
+            data=json.dumps({
+                "id": "ING-CLK-2",
+                "date": "2026-06-15",
+                "warehouse": "Bodega Norte",
+                "condition": "Nuevo",
+                "items": [{"sku": "ME-CAM-01", "category": "ME", "qty": 1, "serials": ["CAM-W2-01"]}],
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(ing2.status_code, 200)
+
+        # 2. Venta con 2 ítems añadidos desde bodegas distintas en la misma salida
+        multi_sale = self.admin_client.post(
+            "/api/salidas/create-atomic",
+            data=json.dumps({
+                "idempotency_key": str(uuid.uuid4()),
+                "salida": {
+                    "date": "2026-06-16",
+                    "warehouse": "Bodega Norte",  # Última bodega seleccionada en el combo global
+                    "pve": "Local",
+                    "items": [
+                        {
+                            "sku": "ME-CAM-01",
+                            "category": "ME",
+                            "qty": 1,
+                            "price": 2400000,
+                            "warehouse": "Bodega Principal",
+                            "serials": ["CAM-W1-01"],
+                        },
+                        {
+                            "sku": "ME-CAM-01",
+                            "category": "ME",
+                            "qty": 1,
+                            "price": 2400000,
+                            "warehouse": "Bodega Norte",
+                            "serials": ["CAM-W2-01"],
+                        },
+                    ],
+                },
+                "factura": self._factura_payload("2026-06-16", "CAM-W1-01, CAM-W2-01", 2),
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(multi_sale.status_code, 201, multi_sale.content)
+
+        stock, serials = _compute_live_stock_and_serials({"ME-CAM-01"})
+        self.assertEqual(stock["ME-CAM-01"]["Bodega Principal"], 0)
+        self.assertEqual(stock["ME-CAM-01"]["Bodega Norte"], 0)
+        self.assertEqual(serials["ME-CAM-01"]["Bodega Principal"], set())
+        self.assertEqual(serials["ME-CAM-01"]["Bodega Norte"], set())
+
+
+
 
 
